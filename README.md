@@ -36,7 +36,7 @@ If you have one of the untested cards, a speed run and a short report in an issu
 ## What works today
 
 - The FlashAttention fixes RDNA3 needs with ROCm 7's clang 22: the mask-less WMMA path and its `ncols2 == 1` kernel,
-  which do not build for gfx110x, are left out on RDNA3 only. Output matched llama.cpp's at temperature 0 in our checks.
+  which do not build for gfx110x, are left out on RDNA3 only.
 - A build with the ROCm 7 SDK from Python wheels, with no ROCm installed on the system:
 
 ```bash
@@ -47,6 +47,8 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
 
   For RDNA4 use the `gfx120X-all` index, for RDNA2 `gfx103X-all`, for RDNA3.5 `gfx1151` (or `gfx1150`), and pass the
   card's target to `build.sh` (these builds are not yet tried).
+- Known problem: Inkling 2 Mini does not run yet. That fix left out a kernel the model needs, and its server hangs on the
+  first message. Being repaired.
 - Mixture-of-experts models larger than the card (`-cmoe --moe-cache-fit -fitt 2048`). Mistral 5 Nano (95B-A7B, Q4,
   53 GB) on an RX 7900 XTX with 64 GB of RAM: 40 to 48 tok/s writing and about 1400 tok/s reading.
 - Keep `-fitt 2048` on a 24 GB card. With the default margin (1 GB) the card filled up after a long prompt at a 40K
