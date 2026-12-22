@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""okyloom serve MODEL.gguf [llama-server options]   start the server with settings that suit the model and the card
+okyloom plan  MODEL.gguf [llama-server options]   print the command and why, start nothing
+
+Any llama-server option you give wins over the one chosen here. Python's standard library only."""
+import ctypes, glob, os, re, shlex, signal, socket, struct, subprocess, sys, threading, time, urllib.request
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+STALL_S = float(os.environ.get("OKYLOOM_STALL_S", 60))  # a start with no sign of progress for this long is stuck
+TRIES = 3
+
+
+def say(text): print(f"okyloom: {text}", file=sys.stderr, flush=True)
+
+
+def gguf_info(path):
+    """The model's scalar metadata, without its tensors or its token lists."""
+    size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    form = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
+    with open(path, "rb") as f:
+        def take(fmt): return struct.unpack("<" + fmt, f.read(struct.calcsize("<" + fmt)))[0]
+        def text(): return f.read(take("Q")).decode("utf-8", "replace")
+        def value(kind):
+            if kind == 8: return text()
+            if kind == 9:
+                inner, count = take("I"), take("Q")
+                if inner in size: f.seek(size[inner] * count, 1)
+                else:
+                    for _ in range(count): value(inner)
+                return None
+            return take(form[kind])
+        if f.read(4) != b"GGUF": raise ValueError("not a GGUF file")
+        if take("I") < 2: raise ValueError("this GGUF version is too old")
+        take("Q"); count = take("Q"); info = {}
+        for _ in range(count):
+            key = text(); v = value(take("I"))
+            if v is not None: info[key] = v
+    return info
+
+
+def model_size(path):
+    """Bytes of the model, all parts of a split file included."""
+    m = re.fullmatch(r"(.*)-\d{5}-of-(\d{5})\.gguf", path)
+    parts = glob.glob(glob.escape(m[1]) + f"-*-of-{m[2]}.gguf") if m else [path]
+    return sum(os.path.getsize(p) for p in parts)
+
+
+def card():
+    """(folder in /sys, bytes of memory) of the largest AMD card, or (None, 0)."""
+    best = (None, 0)
+    for d in glob.glob(os.environ.get("OKYLOOM_DRM", "/sys/class/drm") + "/card[0-9]*/device"):
+        try:
+            if open(d + "/vendor").read().strip() == "0x1002":
+                best = max(best, (d, int(open(d + "/mem_info_vram_total").read())), key=lambda x: x[1])
+        except (OSError, ValueError): pass
+    return best
+
+
+def has(args, *names): return any(a == n or a.startswith(n + "=") for a in args for n in names)
+
+
+def option(args, default, *names):
+    for i, a in enumerate(args):
+        for n in names:
+            if a == n and i + 1 < len(args): return args[i + 1]
+            if a.startswith(n + "="): return a[len(n) + 1:]
+    return default
+
+
+def choose(path, given, vram):
+    """[(options, why, kind)] for this model on this card, leaving out what was given."""
+    info, out = gguf_info(path), []
+    arch = info.get("general.architecture", "")
+    experts, heads = info.get(arch + ".expert_count", 0), info.get(arch + ".nextn_predict_layers", 0)
+    def add(kind, options, why, *names):
+        if not has(given, *names): out.append((options, why, kind))
+    add("base", ["-fa", "on"], "flash attention", "-fa", "--flash-attn")
+    add("base", ["-ctk", "q8_0"], "the chat's memory takes half the room", "-ctk", "--cache-type-k")
+    add("base", ["-ctv", "q8_0"], "the chat's memory takes half the room", "-ctv", "--cache-type-v")
+    add("base", ["-np", "1"], "the whole context for one chat at a time", "-np", "--parallel")
+    margin = 2048 if vram >= 15 << 30 else 1536
+    add("base", ["-fitt", str(margin)], "room left on the card: a full card falls to about 1 token a second", "-fitt", "--fit-target")
+    if experts:
+        if not has(given, "--moe-cache-mib"):
+            add("base", ["--moe-cache-fit"], "the busiest experts stay on the card", "--moe-cache-fit")
+        if vram and model_size(path) > vram:
+            add("base", ["-lm", "mmap"], "larger than the card: no RAM is locked for the rest", "-lm", "--load-mode", "--no-mmap", "--mlock")
+    if not has(given, "--spec-type", "--spec-default", "-md", "--spec-draft-model", "--model-draft", "-hfd", "--spec-draft-hf"):
+        if heads:
+            out.append((["--spec-type", "draft-mtp,ngram-mod"], "drafts with the model's own head, and from text already seen", "mtp"))
+            if not has(given, "--spec-draft-n-max"):
+                out.append((["--spec-draft-n-max", "2" if experts else "4"], "tokens drafted at a time", "mtp"))
+        else:
+            out.append((["--spec-type", "ngram-mod"], "drafts from text already seen, for edits of a file", "ngram"))
+    return out
+
+
+def server_env(server):
+    env, libs = dict(os.environ), [os.path.dirname(server)]
+    rocm = env.get("ROCM_WHEELS")
+    try: rocm = rocm or open(os.path.join(HERE, "build", "rocm-wheels")).read().strip()
+    except OSError: pass
+    if rocm: libs += [rocm + "/_rocm_sdk_core/lib"] + sorted(glob.glob(rocm + "/_rocm_sdk_libraries_*/lib"))
+    env["LD_LIBRARY_PATH"] = ":".join(libs + [x for x in [env.get("LD_LIBRARY_PATH")] if x])
+    env.setdefault("GGML_CUDA_DISABLE_GRAPHS", "1")  # ROCm 7's graphs leak card memory
+    return env
+
+
+class Start:
+    """One start of the server: its output is passed on, and signs of progress are watched until it answers."""
+    def __init__(self, command, env, url, folder):
+        def die_with_parent(): ctypes.CDLL(None).prctl(1, signal.SIGTERM)
+        self.url, self.folder, self.written, self.tail = url, folder, 0, b""
+        self.p = subprocess.Popen(command, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True, preexec_fn=die_with_parent)
+        self.reader = threading.Thread(target=self.pass_on, daemon=True); self.reader.start()
+
+    def pass_on(self):
+        for chunk in iter(lambda: self.p.stdout.read1(65536), b""):
+            self.written += len(chunk); self.tail = (self.tail + chunk)[-4000:]
+            try: sys.stdout.buffer.write(chunk); sys.stdout.buffer.flush()
+            except (OSError, ValueError): pass  # keep reading, or the server would block on a full pipe
+
+    def signs(self):
+        def num(path, field=None):
+            try:
+                s = open(path).read(); return int(re.search(field + r":\s*(\d+)", s)[1]) if field else int(s)
+            except (OSError, ValueError, TypeError): return 0
+        used = num(self.folder + "/mem_info_vram_used") >> 24 if self.folder else 0  # in 16 MB, so a desktop's noise is no progress
+        return self.written, used, num(f"/proc/{self.p.pid}/io", "read_bytes") >> 24, num(f"/proc/{self.p.pid}/status", "VmRSS") >> 14
+
+    def wait(self):
+        """'ready', 'exit' or 'stuck'."""
+        seen, since = None, time.monotonic()
+        while True:
+            if self.p.poll() is not None: self.reader.join(5); return "exit"
+            try:
+                if urllib.request.urlopen(self.url, timeout=2).status == 200: return "ready"
+            except OSError: pass
+            now = self.signs()
+            if now != seen: seen, since = now, time.monotonic()
+            elif time.monotonic() - since > STALL_S: return "stuck"
+            time.sleep(0.3)
+
+    def stop(self):
+        for s, wait in ((signal.SIGTERM, 15), (signal.SIGKILL, 15)):
+            if self.p.poll() is not None: break
+            try: os.killpg(self.p.pid, s)
+            except ProcessLookupError: pass
+            try: self.p.wait(wait)
+            except subprocess.TimeoutExpired: pass
+        return self.p.poll()
+
+
+def main(argv):
+    if len(argv) < 2 or argv[0] not in ("serve", "plan"): print(__doc__); return 0 if argv[:1] in ([], ["-h"], ["--help"]) else 2
+    path, given = os.path.expanduser(argv[1]), argv[2:]
+    if not os.path.isfile(path): say(f"no such model file: {path}"); return 2
+    folder, vram = card()
+    try: chosen = choose(path, given, vram)
+    except (ValueError, KeyError, struct.error, MemoryError, OverflowError) as x: say(f"cannot read {path}: {x}"); return 2
+    server = os.environ.get("OKYLOOM_SERVER") or os.path.join(HERE, "build", "bin", "llama-server")
+    host, port = option(given, os.environ.get("LLAMA_ARG_HOST", "127.0.0.1"), "--host"), int(option(given, os.environ.get("LLAMA_ARG_PORT", "9931"), "--port"))
+    address = ([] if has(given, "--host") else ["--host", host]) + ([] if has(given, "--port") else ["--port", str(port)])
+    def command(picks): return [server, "-m", path] + [w for options, _, _ in picks for w in options] + address + given
+    say(f"card: {vram / 2**30:.0f} GB" if vram else "no AMD card found")
+    for options, why, _ in chosen: say(f"  {' '.join(options):36} {why}")
+    if argv[0] == "plan": print(shlex.join(command(chosen))); return 0
+    if not os.path.isfile(server): say(f"{server} is missing: build it with gfx1100/build.sh"); return 2
+    near = "127.0.0.1" if host in ("0.0.0.0", "localhost") else "[::1]" if host == "::" else host
+    with socket.socket(socket.AF_INET6 if ":" in near else socket.AF_INET) as s:
+        s.settimeout(2)
+        if s.connect_ex((near.strip("[]"), port)) == 0: say(f"port {port} is already in use"); return 2
+    now, asked = [None], []
+    def quit_(number, _):
+        asked.append(number)
+        if now[0] and now[0].p.poll() is None:
+            try: os.killpg(now[0].p.pid, signal.SIGTERM)
+            except ProcessLookupError: pass
+    for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(s, quit_)
+    env, tries = server_env(server), 0
+    prefix = option(given, "", "--api-prefix")
+    while not asked:
+        tries += 1; now[0] = one = Start(command(chosen), env, f"http://{near}:{port}{prefix}/health", folder)
+        state = one.wait()
+        if asked: break
+        if state == "ready":
+            say(f"ready on http://{near}:{port}" + (f", start {tries}" if tries > 1 else ""))
+            code = one.p.wait(); one.reader.join(5)
+            return 0 if asked else code if code >= 0 else 128 - code
+        code = one.stop()
+        if state == "stuck":
+            if tries >= TRIES: say(f"the start stopped moving {tries} times, giving up"); return 1
+            say(f"the start has not moved for {STALL_S:.0f} s, trying again ({tries + 1} of {TRIES})"); continue
+        if any(k == "mtp" for _, _, k in chosen):
+            say("the server ended while starting, trying without the model's own drafting head")
+            chosen = [c for c in chosen if c[2] != "mtp"] + [(["--spec-type", "ngram-mod"], "", "ngram")]; continue
+        say(f"the server ended while starting (exit code {code})"); return code if code and code > 0 else 1
+    if now[0]: now[0].stop()
+    return 0
+
+
+if __name__ == "__main__": sys.exit(main(sys.argv[1:]))

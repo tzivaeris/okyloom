@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/ROCm-7%20%C2%B7%20no%20system%20install-ff6a1a" alt="ROCm 7 from Python wheels, nothing installed on the system">
   <img src="https://img.shields.io/badge/based%20on-llama.cpp%20b13595-555" alt="Based on llama.cpp b13595">
   <br>
-  <img src="https://img.shields.io/badge/Mistral%205%20Nano%2095B-48%20tok%2Fs%20on%20one%20RX%207900%20XTX-2ea44f" alt="Mistral 5 Nano 95B-A7B: 48 tokens a second on one RX 7900 XTX">
+  <img src="https://img.shields.io/badge/Mistral%205%20Nano%2095B-45%20tok%2Fs%20on%20one%20RX%207900%20XTX-2ea44f" alt="Mistral 5 Nano 95B-A7B: 45 tokens a second on one RX 7900 XTX">
   <img src="https://img.shields.io/badge/status-early-orange" alt="Status: early">
   <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-blue" alt="Licence: MIT"></a>
 </p>
@@ -33,6 +33,40 @@ offered upstream. Okyloom is an independent project, not affiliated with AMD.
 
 If you have one of the untested cards, a speed run and a short report in an issue helps a lot: `bench/speed.py` measures loading, writing and reading.
 
+## Start a model
+
+```bash
+./okyloom serve model.gguf -c 40960      # an OpenAI-compatible server on http://127.0.0.1:9931
+./okyloom plan model.gguf                # what it would start, and why
+```
+
+`okyloom` reads the model and the card and chooses the settings; any `llama-server` option you add wins over its choice.
+
+- **Drafting, on by itself.** Text the model has already seen is drafted and only checked, which speeds up returning an
+  edited file. A model with its own drafting head (Qwen3.6, Qwen3.8) uses that too.
+- **Room left on the card.** 2 GB on cards of 16 GB and more. With llama.cpp's 1 GB, Mistral 5 Nano filled a 24 GB card
+  after a long prompt and fell from about 40 tok/s to 1 or less, in 3 of 3 runs (`bench/slowdown.py`).
+- **A start that gets stuck is tried again.** With no sign of progress for 60 seconds the server is stopped and started
+  anew, three times at most. If the drafting head does not load, the model starts without it.
+
+## Speed
+
+RX 7900 XTX, 22 December 2026, against Ollama 0.40.21 with the same model files, thinking off (Inkling could not turn it
+off fully), median of three rounds, tokens a second:
+
+| Model | New code: Ollama | Okyloom | Edited file: Ollama | Okyloom |
+|---|---|---|---|---|
+| Qwen4 35B-A3B Q4 | 76 | 84 | 76 | **547** |
+| Qwen3.6 35B-A3B Q4 | 179 | **222** | 182 | **706** |
+| Muse Glimmer 28B Q4 | 37 | 38 | 37 | **323** |
+| Inkling 2 Mini 26B IQ4 | 49 | 53 | 48 | **116** |
+| Qwen3.8 27B Q4 | 95 | 98 | 114 | **313** |
+| Mistral 5 Nano 95B-A7B Q4 | not available | 46 | not available | 103 |
+
+The edited file is 110 lines returned with one word changed: the best case for drafting, not what every edit gains.
+Reading long prompts is about even. Not yet compared with llama.cpp on Vulkan, Lemonade or Strata. The drafting itself is
+llama.cpp's; Okyloom turns it on and picks its settings. Repeat it with `bench/full.py`.
+
 ## What works today
 
 - The FlashAttention fixes RDNA3 needs with ROCm 7's clang 22: the mask-less WMMA path and its `ncols2 == 1` kernel,
@@ -50,11 +84,8 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
 - Checked before each release (`bench/smoke.py`): every model answers four questions with known answers. Passing now:
   Mistral 5 Nano, Qwen4 35B-A3B, Qwen3.6 35B-A3B, Qwen3.8 27B, Muse Glimmer 28B and Inkling 2 Mini.
 - Not yet: Gemma 4 31B from Ollama's own file, which holds the vision part in the same GGUF.
-- Mixture-of-experts models larger than the card (`-cmoe --moe-cache-fit -fitt 2048`). Mistral 5 Nano (95B-A7B, Q4,
-  53 GB) on an RX 7900 XTX with 64 GB of RAM: 40 to 48 tok/s writing and about 1400 tok/s reading.
-- Keep `-fitt 2048` on a 24 GB card. With the default margin (1 GB) the card filled up after a long prompt at a 40K
-  context, the driver moved memory out of it, and writing fell from about 40 tok/s to 1 or less, in 3 of 3 runs. With
-  2 GB it stayed at full speed in 2 of 2. `bench/slowdown.py` repeats this.
+- Mixture-of-experts models larger than the card: Mistral 5 Nano (95B-A7B, Q4, 53 GB) with 64 GB of RAM writes 40 to 46
+  tok/s and reads about 1600, without locking RAM.
 
 ## Next
 

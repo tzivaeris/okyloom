@@ -16,4 +16,4 @@ cmake -S . -B build -G Ninja -DGGML_HIP=ON -DAMDGPU_TARGETS=$arch -DCMAKE_HIP_AR
   -DCMAKE_HIP_FLAGS="-I$R/_rocm_sdk_devel/include --rocm-device-lib-path=$HIP_DEVICE_LIB_PATH" \
   -DGGML_HIP_NO_VMM=ON -DLLAMA_CURL=OFF > build-config.log 2>&1 || { echo "configure failed: build-config.log"; exit 1; }
 nice -n 10 cmake --build build -j "${JOBS:-12}" --target llama-server llama-bench llama-cli > build.log 2>&1 \
-  && echo "built: build/bin" || { echo "build failed: build.log"; exit 1; }
+  && echo "$R" > build/rocm-wheels && echo "built: build/bin" || { echo "build failed: build.log"; exit 1; }

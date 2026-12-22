@@ -3,16 +3,23 @@
 Tasks: new code, a file returned with one change, 8K and 32K prompts. Records speed, card memory, power and the text's hash.
 "okyloom ngram" drafts from text already seen (--spec-default), "okyloom mtp" with the model's own drafting head ("mtp" in
 MODELS.json: tokens drafted at a time), which Ollama turns on by itself for a model that has one.
+"no_think" in MODELS.json: arguments for a model whose template cannot turn thinking off.
 usage: full.py OUT.jsonl MODELS.json [--rounds N] [names...]"""
-import glob, hashlib, json, os, signal, subprocess, sys, threading, time, urllib.request
+import difflib, glob, hashlib, json, os, re, signal, subprocess, sys, threading, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import speed
 
 CTX = 40960
 SOURCE = "".join(open(os.path.join(speed.OKY, "..", "..", "scripts", "moe-cache-tune.py")).readlines()[:110])
 TASKS = [("code", lambda: speed.SHORT, 400),
-         ("edit", lambda: "Return this whole file unchanged, except rename the variable `args` to `options`. Only the code.\n\n" + SOURCE, 1500),
+         ("edit", lambda: "Return this whole file unchanged, except rename the variable `args` to `options`. Only the code.\n\n" + SOURCE, 3000),
          ("read_8k", lambda: speed.prompt(8000), 128), ("read_32k", lambda: speed.prompt(32000), 128)]
+WANTED = re.sub(r"\bargs\b", "options", SOURCE).strip().splitlines()
+
+def copied(text):  # how much of the wanted file came back, 1.0 when every line did
+    m = re.search(r"```\w*\n(.*?)(```|$)", text, re.S)
+    return round(difflib.SequenceMatcher(None, WANTED, (m[1] if m else text).strip().splitlines(), False).ratio(), 3)
+
 POWER = max(glob.glob("/sys/class/drm/card[0-9]/device/hwmon/hwmon*/power1_average"),
             key=lambda f: int(open(os.path.join(f.split("/hwmon")[0], "mem_info_vram_total")).read()))
 
@@ -28,7 +35,7 @@ def okyloom(m, extra):
     log = open(m["log"].replace(".log", "-full.log"), "a")
     p = subprocess.Popen([f"{speed.OKY}/llama-server", "-m", m["gguf"], "--host", "127.0.0.1", "--port", str(speed.PORT), "-c", str(CTX), "-ctk", "q8_0",
         "-ctv", "q8_0", "-fa", "on", "--fit", "on", "--moe-cache-fit", "-fitt", "2048", "-np", "1", "--jinja", "--threads", "16", "--no-webui"]
-        + m.get("oky_args", []) + extra, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        + m.get("oky_args", []) + m.get("no_think", []) + extra, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
     t0 = time.time()
     def end():
         if p.poll() is None:
@@ -38,7 +45,7 @@ def okyloom(m, extra):
         time.sleep(4)
     def ask(text, n):
         r = speed.post(f"http://127.0.0.1:{speed.PORT}/v1/chat/completions", {"messages": [{"role": "user", "content": text}], "max_tokens": n,
-                       "temperature": 0, "seed": 1, "cache_prompt": False, "chat_template_kwargs": {"enable_thinking": False}}, timeout=300)
+                       "temperature": 0, "seed": 1, "cache_prompt": False, "reasoning_effort": "none", "chat_template_kwargs": {"enable_thinking": False}}, timeout=300)
         t, msg = r["timings"], r["choices"][0]["message"]
         return dict(prompt_n=t["prompt_n"], read=round(t["prompt_per_second"]), gen_n=t["predicted_n"], write=round(t["predicted_per_second"], 1),
                     drafted=t.get("draft_n"), accepted=t.get("draft_n_accepted"), thought=len(msg.get("reasoning_content") or ""), text=msg.get("content") or "")
@@ -65,7 +72,7 @@ def one(out, m, name, make, extra, turn):
         ask(speed.prompt(8000), 8)
         for task, text, n in TASKS:
             with Watts() as w: r = ask(text(), n)
-            body = r.pop("text"); row[task] = dict(r, watts=round(sum(w.seen) / max(len(w.seen), 1)), sha=hashlib.sha256(body.encode()).hexdigest()[:10], chars=len(body))
+            body = r.pop("text"); row[task] = dict(r, watts=round(sum(w.seen) / max(len(w.seen), 1)), sha=hashlib.sha256(body.encode()).hexdigest()[:10], chars=len(body), **({"copied": copied(body)} if task == "edit" else {}))
         row["card_mib"] = speed.card_mib()
     except Exception as x: row["error"] = f"{type(x).__name__}: {x}"[:250]
     finally:
