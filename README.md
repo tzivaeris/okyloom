@@ -47,12 +47,11 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
 
   For RDNA4 use the `gfx120X-all` index, for RDNA2 `gfx103X-all`, for RDNA3.5 `gfx1151` (or `gfx1150`), and pass the
   card's target to `build.sh` (these builds are not yet tried).
-- Mixture-of-experts models larger than the card (`-cmoe --moe-cache-fit`). Mistral 5 Nano (95B-A7B, Q4, 53 GB) on an
-  RX 7900 XTX with 64 GB of RAM: about 48 tok/s writing and 1400 tok/s reading.
-  These settings (`-lm none`) lock about 45 GB of RAM: close other large programs first, or the
-  machine can run
-  out of memory. `-lm mmap` avoids the lock but is far too slow here today (about 1 tok/s writing), a problem we are
-  looking into.
+- Mixture-of-experts models larger than the card (`-cmoe --moe-cache-fit -fitt 2048`). Mistral 5 Nano (95B-A7B, Q4,
+  53 GB) on an RX 7900 XTX with 64 GB of RAM: 40 to 48 tok/s writing and about 1400 tok/s reading.
+- Keep `-fitt 2048` on a 24 GB card. With the default margin (1 GB) the card filled up after a long prompt at a 40K
+  context, the driver moved memory out of it, and writing fell from about 40 tok/s to 1 or less, in 3 of 3 runs. With
+  2 GB it stayed at full speed in 2 of 2. `bench/slowdown.py` repeats this.
 
 ## Next
 

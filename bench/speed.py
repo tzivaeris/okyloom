@@ -43,7 +43,7 @@ class Okyloom:
         env = dict(os.environ, GGML_CUDA_DISABLE_GRAPHS="1",
                    LD_LIBRARY_PATH=f"{OKY}:{ROCM}/_rocm_sdk_core/lib:{ROCM}/_rocm_sdk_libraries_gfx110X_dgpu/lib")
         args = [f"{OKY}/llama-server", "-m", self.m["gguf"], "--host", "127.0.0.1", "--port", str(PORT), "-c", "40960",
-                "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "--fit", "on", "--moe-cache-fit", "-np", "1", "--jinja",
+                "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "--fit", "on", "--moe-cache-fit", "-fitt", "2048", "-np", "1", "--jinja",
                 "--threads", "16", "--no-webui"] + self.m.get("oky_args", [])
         self.log = open(self.m["log"], "w")
         t0 = time.time()

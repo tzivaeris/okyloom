@@ -8,7 +8,6 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import speed
 
 CASES = [  # name, MemoryMax, load mode, LLAMA_MOE_CACHE_DIRECT_IO
-    ("pinned, no limit", None, "none", None),
     ("mmap, no limit", None, "mmap", None),
     ("mmap, 40 GB", "40G", "mmap", None),
     ("mmap, 30 GB", "30G", "mmap", None),
@@ -31,7 +30,7 @@ def main():
                    LD_LIBRARY_PATH=f"{speed.OKY}:{speed.ROCM}/_rocm_sdk_core/lib:{speed.ROCM}/_rocm_sdk_libraries_gfx110X_dgpu/lib")
         if dio is not None: env["LLAMA_MOE_CACHE_DIRECT_IO"] = dio
         args = [f"{speed.OKY}/llama-server", "-m", ggufs[0], "--host", "127.0.0.1", "--port", str(speed.PORT), "-c", "16384",
-                "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "--fit", "on", "-cmoe", "--moe-cache-fit", "-lm", lm,
+                "-ctk", "q8_0", "-ctv", "q8_0", "-fa", "on", "--fit", "on", "-cmoe", "--moe-cache-fit", "-fitt", "2048", "-lm", lm,
                 "-np", "1", "--jinja", "--threads", "16", "--no-webui"]
         if limit:
             args = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0"] + args
