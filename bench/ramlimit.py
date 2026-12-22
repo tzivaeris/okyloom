@@ -2,6 +2,7 @@
 """A model larger than RAM, without a larger model: Mistral 5 Nano (46.5 GB of experts) under a cgroup memory limit.
 Each case drops the model's pages from the page cache first (posix_fadvise DONTNEED), then starts llama-server in a
 systemd scope with MemoryMax and no swap, and measures writing at an empty context and reading an 8K prompt.
+Cases already in OUT.jsonl are skipped.
 usage: ramlimit.py OUT.jsonl GGUF [GGUF...]"""
 import json, os, subprocess, sys, time, signal, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -24,7 +25,9 @@ def evict(paths):
 
 def main():
     out, ggufs = sys.argv[1], sys.argv[2:]
+    done = {json.loads(l)["case"] for l in open(out)} if os.path.exists(out) else set()
     for name, limit, lm, dio in CASES:
+        if name in done: continue
         evict(ggufs); time.sleep(2)
         env = dict(os.environ, GGML_CUDA_DISABLE_GRAPHS="1",
                    LD_LIBRARY_PATH=f"{speed.OKY}:{speed.ROCM}/_rocm_sdk_core/lib:{speed.ROCM}/_rocm_sdk_libraries_gfx110X_dgpu/lib")
@@ -34,7 +37,7 @@ def main():
                 "-np", "1", "--jinja", "--threads", "16", "--no-webui"]
         if limit:
             args = ["systemd-run", "--user", "--scope", "--quiet", "-p", f"MemoryMax={limit}", "-p", "MemorySwapMax=0"] + args
-        log = open(os.path.join(os.path.dirname(out), "logs", f"ram-{name.replace(' ', '').replace(',', '_')}.log"), "w")
+        log = open(os.path.join(os.path.dirname(out), "logs", f"ram-{name.replace(' ', '').replace(',', '_').replace('/', '')}.log"), "w")
         row = dict(case=name, limit=limit, load_mode=lm, direct_io=dio, when=time.strftime("%F %T"))
         t0 = time.time()
         p = subprocess.Popen(args, env=env, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)

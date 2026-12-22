@@ -47,8 +47,9 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
 
   For RDNA4 use the `gfx120X-all` index, for RDNA2 `gfx103X-all`, for RDNA3.5 `gfx1151` (or `gfx1150`), and pass the
   card's target to `build.sh` (these builds are not yet tried).
-- Known problem: Inkling 2 Mini does not run yet. That fix left out a kernel the model needs, and its server hangs on the
-  first message. Being repaired.
+- Checked before each release (`bench/smoke.py`): every model answers four questions with known answers. Passing now:
+  Mistral 5 Nano, Qwen4 35B-A3B, Qwen3.6 35B-A3B, Qwen3.8 27B, Muse Glimmer 28B and Inkling 2 Mini.
+- Not yet: Gemma 4 31B from Ollama's own file, which holds the vision part in the same GGUF.
 - Mixture-of-experts models larger than the card (`-cmoe --moe-cache-fit -fitt 2048`). Mistral 5 Nano (95B-A7B, Q4,
   53 GB) on an RX 7900 XTX with 64 GB of RAM: 40 to 48 tok/s writing and about 1400 tok/s reading.
 - Keep `-fitt 2048` on a 24 GB card. With the default margin (1 GB) the card filled up after a long prompt at a 40K
