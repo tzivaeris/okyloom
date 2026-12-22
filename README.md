@@ -1,3 +1,30 @@
+# Okyloom
+
+**A fast local inference engine for AMD RDNA3 cards** (RX 7900 XTX/XT/GRE, 7800 XT, 7700 XT, 7600: gfx1100, gfx1101, gfx1102).
+The name comes from the Greek ωκύς, *swift*.
+
+Okyloom is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT). Upstream llama.cpp follows below,
+unchanged; Okyloom's own changes sit in their own commits on top of tag `upstream-b13595`.
+
+Status: early. What works today:
+
+- The FlashAttention fixes RDNA3 needs with ROCm 7's clang 22 (the mask-less WMMA path and its `ncols2 == 1` kernel,
+  which do not build for gfx110x, are left out on RDNA3 only).
+- A build with the ROCm 7 SDK from Python wheels, with no ROCm installed on the system:
+
+```bash
+python3 -m venv rocm && rocm/bin/pip install --index-url https://rocm.nightlies.amd.com/v2/gfx110X-dgpu/ "rocm[libraries,devel]" cmake ninja
+ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
+```
+
+- Mixture-of-experts models larger than the card, with the busiest experts kept on the card (`-cmoe --moe-cache-fit`).
+  Mistral 5 Nano (95B-A7B, Q4, 53 GB) on a 7900 XTX with 64 GB of RAM: about 48 tok/s writing, 1400 tok/s reading.
+
+Next: RAM as a level between the SSD and the card for models larger than RAM, prefetch of the experts likely next,
+kernels tuned for RDNA3, and a ready archive. See [gfx1100/PLAN.md](gfx1100/PLAN.md).
+
+---
+
 # llama.cpp
 
 ![llama.cpp](https://raw.githubusercontent.com/ggml-org/llama-brand/refs/heads/master/logo/svg/cover/llama-cpp/cover-llama-cpp-dark.svg)

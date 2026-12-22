@@ -5,7 +5,7 @@
 set -e
 cd "$(dirname "$0")/.."
 arch=${1:-gfx1100}
-R=${ROCM_WHEELS:-$HOME/Projects/Tools/PolyStrata/terminal/.venv/lib/python3.12/site-packages}
+R=${ROCM_WHEELS:?set ROCM_WHEELS to the site-packages folder holding the ROCm SDK wheels (_rocm_sdk_devel)}
 [ -d "$R/_rocm_sdk_devel" ] || { echo "no ROCm SDK wheels in $R (set ROCM_WHEELS)"; exit 1; }
 export PATH="$R/cmake/data/bin:$R/../../../bin:$R/_rocm_sdk_devel/bin:$R/_rocm_sdk_devel/llvm/bin:$PATH"
 export ROCM_PATH=$R/_rocm_sdk_devel HIP_PATH=$R/_rocm_sdk_devel HIP_PLATFORM=amd
