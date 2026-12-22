@@ -5,7 +5,7 @@
 <h1 align="center">Okyloom</h1>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/AMD%20Radeon-RDNA3%20tested%20%C2%B7%20RDNA2%20%C2%B7%20RDNA3.5%20%C2%B7%20RDNA4-ED1C24?logo=amd&amp;logoColor=white" alt="AMD Radeon: RDNA3 tested; RDNA2, RDNA3.5 and RDNA4 planned">
+  <img src="https://img.shields.io/badge/AMD%20Radeon-RDNA3%20tested%20%C2%B7%20RDNA2%20%C2%B7%20RDNA3.5%20%C2%B7%20RDNA4%20planned-ED1C24?logo=amd&amp;logoColor=white" alt="AMD Radeon: RDNA3 tested; RDNA2, RDNA3.5 and RDNA4 planned">
   <img src="https://img.shields.io/badge/ROCm-7%20%C2%B7%20no%20system%20install-ff6a1a" alt="ROCm 7 from Python wheels, nothing installed on the system">
   <img src="https://img.shields.io/badge/based%20on-llama.cpp%20b13595-555" alt="Based on llama.cpp b13595">
   <br>
@@ -20,7 +20,7 @@ the rest in RAM.
 
 It is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), whose README follows below, unchanged.
 Okyloom's own changes sit in their own commits on top of tag `upstream-b13595`, so each one can be read, measured and
-offered upstream.
+offered upstream. Okyloom is an independent project, not affiliated with AMD.
 
 ## Cards
 
@@ -49,6 +49,7 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
   card's target to `build.sh` (these builds are not yet tried).
 - Mixture-of-experts models larger than the card (`-cmoe --moe-cache-fit`). Mistral 5 Nano (95B-A7B, Q4, 53 GB) on an
   RX 7900 XTX with 64 GB of RAM: about 48 tok/s writing and 1400 tok/s reading.
+  These settings (`-lm none`) lock about 45 GB of RAM: close other large programs first, or use `-lm mmap`, which is slower.
 
 ## Next
 
