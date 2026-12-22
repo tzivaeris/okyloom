@@ -1,4 +1,6 @@
-# An engine for RDNA3 cards
+# Okyloom: an engine for RDNA3 cards
+
+Okyloom, from the Greek ωκύς (swift): a fast local inference engine for AMD RDNA3, companion to Eidoloom.
 
 Built on llama.cpp (MIT, tag b13595, `upstream-b13595`). Target: AMD RDNA3 (gfx1100, 1101, 1102: RX 7900 XTX/XT/GRE,
 7800 XT, 7700 XT, 7600), which the newer engines leave out. Our changes stay in their own commits on top of upstream,
