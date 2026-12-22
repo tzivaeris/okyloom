@@ -63,7 +63,22 @@ off fully), median of three rounds, tokens a second:
 | Qwen3.8 27B Q4 | 95 | 98 | 114 | **313** |
 | Mistral 5 Nano 95B-A7B Q4 | not available | 46 | not available | 103 |
 
-The edited file is 110 lines returned with one word changed: the best case for drafting, not what every edit gains.
+That edited file is 110 lines returned with one word changed, the best case for drafting. The more an edit changes, the
+less it gains. Writing speed against Ollama on five edits of a module, two rounds, every answer run against tests
+(`bench/edits.py`):
+
+| Model | One constant renamed | Only the changed function | Types and docstrings | A name changed everywhere | Rewritten as a class |
+|---|---|---|---|---|---|
+| Qwen4 35B-A3B | 4.8x | 1.8x | 1.6x | 1.2x | 1.1x |
+| Qwen3.6 35B-A3B | 3.0x | 1.7x | 1.4x | 1.2x | 1.2x |
+| Muse Glimmer 28B | 4.6x | 1.7x | 1.6x | 1.2x | 1.05x |
+| Inkling 2 Mini 26B | 3.1x | 1.4x | 1.5x | 2.1x | 1.1x |
+| Qwen3.8 27B | 2.2x | 1.3x | 1.1x | **0.9x** | **0.96x** |
+
+Qwen3.8-Flash-Next (125B, IQ3_XXS, 76 GB) runs, at about 36 tok/s of new code and 1300 tok/s of reading. Strata, an
+engine made for that model, writes about 100 and reads 2300 to 2800 with its own drafter on the same card and file: use
+Strata for it today.
+
 Reading long prompts is about even. Not yet compared with llama.cpp on Vulkan, Lemonade or Strata. The drafting itself is
 llama.cpp's; Okyloom turns it on and picks its settings. Repeat it with `bench/full.py`.
 

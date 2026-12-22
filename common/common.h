@@ -387,6 +387,10 @@ struct common_params_speculative_ngram_mod {
 
     int32_t n_max = 64;
     int32_t n_min = 48;
+
+    // 0: every draft may take n_max tokens
+    // otherwise the first draft takes at most n_start, the limit doubles while whole drafts are accepted and falls back when one is not
+    int32_t n_start = 0;
 };
 
 struct common_params_speculative_ngram_map {
