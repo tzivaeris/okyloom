@@ -2011,7 +2011,12 @@ static __global__ void flash_attn_ext_f16(
 #endif // __CUDA_ARCH__ == GGML_CUDA_CC_TURING
 
 #if defined(AMD_WMMA_AVAILABLE)
+#if defined(RDNA3) && !defined(RDNA3_5)
+    // clang 22 (ROCm 7) fails on the ncols2 == 1 variant for gfx110x; fattn.cu never picks it there
+    if (ncols1*ncols2 < 16 || ncols2 == 1 || DKQ > 256) {
+#else
     if (ncols1*ncols2 < 16 || DKQ > 256) {
+#endif
         NO_DEVICE_CODE;
         return;
     }

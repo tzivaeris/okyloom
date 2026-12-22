@@ -1161,7 +1161,8 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
 
     // Mask-less attention with many queries (e.g. vision encoders) cannot use the GQA tiles above.
     // The WMMA kernel is still much faster than the tile kernel for this case:
-    if (amd_wmma_available(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
+    // Not on RDNA3: clang 22 (ROCm 7) cannot build this kernel with ncols2 == 1 for gfx110x, so it is left out there.
+    if (amd_wmma_available(cc) && !GGML_CUDA_CC_IS_RDNA3_0(cc) && !mask && Q->ne[0] <= 256 && Q->ne[1] >= 128) {
         return BEST_FATTN_KERNEL_MMA_F16;
     }
 
