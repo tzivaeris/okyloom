@@ -1,27 +1,59 @@
-# Okyloom
+<p align="center">
+  <img src="docs/okyloom-mark.svg" width="140" alt="The Okyloom logo">
+</p>
 
-**A fast local inference engine for AMD RDNA3 cards** (RX 7900 XTX/XT/GRE, 7800 XT, 7700 XT, 7600: gfx1100, gfx1101, gfx1102).
-The name comes from the Greek ωκύς, *swift*.
+<h1 align="center">Okyloom</h1>
 
-Okyloom is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT). Upstream llama.cpp follows below,
-unchanged; Okyloom's own changes sit in their own commits on top of tag `upstream-b13595`.
+<p align="center">
+  <img src="https://img.shields.io/badge/AMD%20Radeon-RDNA3%20tested%20%C2%B7%20RDNA2%20%C2%B7%20RDNA3.5%20%C2%B7%20RDNA4-ED1C24?logo=amd&amp;logoColor=white" alt="AMD Radeon: RDNA3 tested; RDNA2, RDNA3.5 and RDNA4 planned">
+  <img src="https://img.shields.io/badge/ROCm-7%20%C2%B7%20no%20system%20install-ff6a1a" alt="ROCm 7 from Python wheels, nothing installed on the system">
+  <img src="https://img.shields.io/badge/based%20on-llama.cpp%20b13595-555" alt="Based on llama.cpp b13595">
+  <br>
+  <img src="https://img.shields.io/badge/Mistral%205%20Nano%2095B-48%20tok%2Fs%20on%20one%20RX%207900%20XTX-2ea44f" alt="Mistral 5 Nano 95B-A7B: 48 tokens a second on one RX 7900 XTX">
+  <img src="https://img.shields.io/badge/status-early-orange" alt="Status: early">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/licence-MIT-blue" alt="Licence: MIT"></a>
+</p>
 
-Status: early. What works today:
+Okyloom (from the Greek ωκύς, *swift*) is a local inference engine for AMD Radeon cards. It runs large language models,
+including mixture-of-experts models far larger than the card, on one consumer GPU: the busiest experts stay on the card,
+the rest in RAM.
 
-- The FlashAttention fixes RDNA3 needs with ROCm 7's clang 22 (the mask-less WMMA path and its `ncols2 == 1` kernel,
-  which do not build for gfx110x, are left out on RDNA3 only).
+It is built on [llama.cpp](https://github.com/ggml-org/llama.cpp) (MIT), whose README follows below, unchanged.
+Okyloom's own changes sit in their own commits on top of tag `upstream-b13595`, so each one can be read, measured and
+offered upstream.
+
+## Cards
+
+| Family | Cards | Target | State |
+|---|---|---|---|
+| RDNA3 | RX 7900 XTX/XT/GRE, 7800 XT, 7700 XT, 7600 | gfx1100, gfx1101, gfx1102 | tested on an RX 7900 XTX |
+| RDNA4 | RX 9070 XT/9070, 9060 XT | gfx1200, gfx1201 | not yet built or tested |
+| RDNA3.5 | Ryzen AI 300, Ryzen AI Max (Strix Halo) | gfx1150, gfx1151 | not yet built or tested |
+| RDNA2 | RX 6900/6800/6700/6600 | gfx1030, gfx1031, gfx1032 | not yet built or tested |
+
+If you have one of the untested cards, a speed run and a short report in an issue helps a lot: `bench/speed.py` measures loading, writing and reading.
+
+## What works today
+
+- The FlashAttention fixes RDNA3 needs with ROCm 7's clang 22: the mask-less WMMA path and its `ncols2 == 1` kernel,
+  which do not build for gfx110x, are left out on RDNA3 only. Output matched llama.cpp's at temperature 0 in our checks.
 - A build with the ROCm 7 SDK from Python wheels, with no ROCm installed on the system:
 
 ```bash
-python3 -m venv rocm && rocm/bin/pip install --index-url https://rocm.nightlies.amd.com/v2/gfx110X-dgpu/ "rocm[libraries,devel]" cmake ninja
+python3 -m venv rocm
+rocm/bin/pip install --index-url https://rocm.nightlies.amd.com/v2/gfx110X-dgpu/ "rocm[libraries,devel]" cmake ninja
 ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
 ```
 
-- Mixture-of-experts models larger than the card, with the busiest experts kept on the card (`-cmoe --moe-cache-fit`).
-  Mistral 5 Nano (95B-A7B, Q4, 53 GB) on a 7900 XTX with 64 GB of RAM: about 48 tok/s writing, 1400 tok/s reading.
+  For RDNA4 use the `gfx120X-all` index, for RDNA2 `gfx103X-all`, for RDNA3.5 `gfx1151` (or `gfx1150`), and pass the
+  card's target to `build.sh` (these builds are not yet tried).
+- Mixture-of-experts models larger than the card (`-cmoe --moe-cache-fit`). Mistral 5 Nano (95B-A7B, Q4, 53 GB) on an
+  RX 7900 XTX with 64 GB of RAM: about 48 tok/s writing and 1400 tok/s reading.
 
-Next: RAM as a level between the SSD and the card for models larger than RAM, prefetch of the experts likely next,
-kernels tuned for RDNA3, and a ready archive. See [gfx1100/PLAN.md](gfx1100/PLAN.md).
+## Next
+
+RAM as a level between the SSD and the card for models larger than RAM, prefetch of the experts likely next, kernels
+tuned per family, and ready archives for each one. See [gfx1100/PLAN.md](gfx1100/PLAN.md).
 
 ---
 
