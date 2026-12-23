@@ -72,9 +72,33 @@ def card():
     return best
 
 
-def ram_free():
-    try: return int(re.search(r"MemAvailable:\s*(\d+)", open(os.environ.get("OKYLOOM_MEMINFO", "/proc/meminfo")).read())[1]) << 10
+def ram_free(field="MemAvailable"):
+    try: return int(re.search(field + r":\s*(\d+)", open(os.environ.get("OKYLOOM_MEMINFO", "/proc/meminfo")).read())[1]) << 10
     except (OSError, TypeError): return 0
+
+
+ROOM = '''
+import mmap, sys
+need, held = int(sys.argv[1]), []
+while need > 0:
+    m = mmap.mmap(-1, min(need, 1 << 30), flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
+    m.madvise(14)  # MADV_HUGEPAGE
+    m.madvise(23)  # MADV_POPULATE_WRITE
+    held.append(m); need -= len(m)
+'''
+
+
+def make_room(size):
+    """Empties the system's file cache for size bytes, by holding that much memory for a moment in a process of its own.
+    The card reads the RAM of the experts directly, and the driver stops it whenever the system moves or swaps a page of that RAM.
+    That happens when the experts are loaded while the RAM is full of cached files, for example of the model that ran before."""
+    if not size or ram_free("MemFree") >= size or ram_free() < size + (4 << 30): return
+    started = time.time()
+    def first_to_go():
+        with open("/proc/self/oom_score_adj", "w") as f: f.write("1000")
+    try: done = subprocess.run([sys.executable, "-c", ROOM, str(size)], preexec_fn=first_to_go, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
+    except (OSError, subprocess.SubprocessError): done = False
+    if done: say(f"made room for {size / 2**30:.0f} GB in RAM ({time.time() - started:.0f} s)")
 
 
 def has(args, *names): return any(a == n or a.startswith(n + "=") for a in args for n in names)
@@ -103,7 +127,8 @@ def choose(path, given, vram):
         add("base", ["--override-kv", "tokenizer.ggml.model=str:gemma4,tokenizer.ggml.add_space_prefix=bool:false"], "the file names the wrong tokenizer", "--override-kv")
     if arch == "gemma4" and "tokenizer.chat_template" not in info:
         add("base", ["--jinja", "--chat-template-file", os.path.join(HERE, "models", "templates", "google-gemma-4-31B-it.jinja")], "the file has no chat template", "--chat-template-file", "--chat-template")
-    margin = 2048 if vram >= 15 << 30 else 1536
+    drafter = has(given, "-md", "--spec-draft-model", "--model-draft", "-hfd", "--spec-draft-hf")
+    margin = (2048 if vram >= 15 << 30 else 1536) + (1024 if drafter else 0)
     add("base", ["-fitt", str(margin)], "room left on the card: a full card falls to about 1 token a second", "-fitt", "--fit-target")
     if experts:
         if not has(given, "--moe-cache-mib"):
@@ -111,7 +136,7 @@ def choose(path, given, vram):
         in_experts, in_rest = model_size(path)
         if vram and in_experts + in_rest + (margin << 20) > vram:
             if ram_free() - in_experts >= RAM_LEFT:
-                add("base", ["-lm", "none"], "larger than the card: the rest in locked RAM, the faster way", "-lm", "--load-mode", "--no-mmap", "--mlock")
+                add("base", ["-lm", "dio"], "larger than the card: the rest in RAM the card reads, loaded past the file cache", "-lm", "--load-mode", "--no-mmap", "--mlock")
             else:
                 add("base", ["-lm", "mmap"], "larger than the card: no RAM is locked for the rest", "-lm", "--load-mode", "--no-mmap", "--mlock")
     if not has(given, "--spec-type", "--spec-default", "-md", "--spec-draft-model", "--model-draft", "-hfd", "--spec-draft-hf"):
@@ -121,7 +146,7 @@ def choose(path, given, vram):
                 out.append((["--spec-draft-n-max", "2" if experts else "4"], "tokens drafted at a time", "mtp"))
         else:
             out.append((NGRAM, "drafts from text already seen, short at first, for edits of a file", "ngram"))
-    elif has(given, "-md", "--spec-draft-model", "--model-draft", "-hfd", "--spec-draft-hf"):
+    elif drafter:
         add("base", ["--spec-draft-n-ubatch", "512"], "the drafter reads long prompts in small parts: large ones filled the card", "--spec-draft-n-ubatch")
     return out
 
@@ -209,7 +234,9 @@ def main(argv):
     for s in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(s, quit_)
     env, tries = server_env(server), 0
     prefix = option(given, "", "--api-prefix")
+    room = model_size(path)[0] + (2 << 30) if option(command(chosen), "", "-lm", "--load-mode") in ("dio", "none") else 0
     while not asked:
+        make_room(room)
         tries += 1; now[0] = one = Start(command(chosen), env, f"http://{near}:{port}{prefix}/health", folder)
         state = one.wait()
         if asked: break

@@ -608,6 +608,38 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
 #endif // USE_CUDA_GRAPH
     }
 
+#ifdef GGML_USE_HIP
+    size_t idle_size() const {
+        size_t res = 0;
+        for (const ggml_cuda_buffer & b : buffer_pool) {
+            res += b.ptr != nullptr ? b.size : 0;
+        }
+        return res;
+    }
+
+    // a full AMD card does not fail the allocation: the driver moves other buffers to host memory and everything slows down many times,
+    // so the buffers that a larger one replaces are freed before the card is nearly full
+    void make_room(size_t size) {
+        static const size_t min_free = [] {
+            const char * env = getenv("GGML_CUDA_POOL_MIN_FREE_MIB");
+            return (env != nullptr ? (size_t) atoll(env) : (size_t) 1024)*1024*1024;
+        }();
+        constexpr size_t min_size = 16ull*1024*1024; // smaller buffers do not fill the card
+        if (size < min_size || idle_size() < min_size) {
+            return;
+        }
+        size_t free  = 0;
+        size_t total = 0;
+        if (cudaMemGetInfo(&free, &total) != cudaSuccess || free >= size + min_free) {
+            return;
+        }
+        GGML_LOG_DEBUG(GGML_CUDA_NAME " pool[%d]: %zu MiB of device memory left, freeing %zu MiB of cached buffers\n", device, free/1024/1024, idle_size()/1024/1024);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        clear_pool();
+        invalidate_cuda_graphs();
+    }
+#endif // GGML_USE_HIP
+
     void * alloc(size_t size, size_t * actual_size) override {
 #ifdef DEBUG_CUDA_MALLOC
         int nnz = 0;
@@ -650,6 +682,9 @@ struct ggml_cuda_pool_leg : public ggml_cuda_pool {
         size_t look_ahead_size = (size_t) (1.05 * size);
         look_ahead_size = 256 * ((look_ahead_size + 255)/256);
         ggml_cuda_set_device(device);
+#ifdef GGML_USE_HIP
+        make_room(look_ahead_size);
+#endif // GGML_USE_HIP
         cudaError_t err = ggml_cuda_device_malloc(&ptr, look_ahead_size, device);
         if (err == cudaErrorMemoryAllocation) {
             (void)cudaGetLastError();

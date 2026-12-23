@@ -67,9 +67,19 @@ class Okyloom(unittest.TestCase):
         G = 1 << 30; open(self.d + "/mem", "w").write("MemAvailable: %d kB\n" % (58 << 20)); self.env["OKYLOOM_MEMINFO"] = self.d + "/mem"
         gguf(self.d + "/fits.gguf", {"blk.0.ffn_up_exps.weight": 15 * G, "per_layer_token_embd.weight": 20 * G, "output.weight": G}, expert_count=8)
         gguf(self.d + "/big.gguf", {"blk.0.ffn_up_exps.weight": 40 * G, "output.weight": G}, expert_count=8)
-        self.assertNotIn("-lm", self.plan("fits").stdout); self.assertIn("-lm none", self.plan("big").stdout); self.assertNotIn("-lm none", self.plan("big", "-lm", "mmap").stdout)
+        self.assertNotIn("-lm", self.plan("fits").stdout); self.assertIn("-lm dio", self.plan("big").stdout); self.assertNotIn("-lm dio", self.plan("big", "-lm", "mmap").stdout)
         gguf(self.d + "/big-00001-of-00002.gguf", {"blk.0.ffn_up_exps.weight": 25 * G}, expert_count=8); gguf(self.d + "/big-00002-of-00002.gguf", {"blk.1.ffn_up_exps.weight": 25 * G})
         self.assertIn("-lm mmap", self.plan("big-00001-of-00002").stdout)
+        self.assertIn("-fitt 3072", self.plan("big", "-md", "drafter.gguf").stdout)
+    def test_room_in_ram(self):
+        mod = {"__name__": "okyloom", "__file__": ROOT + "/okyloom"}; exec(compile(open(ROOT + "/okyloom").read(), "okyloom", "exec"), mod); ran, said = [], []
+        mod["subprocess"] = type("S", (), dict(run=lambda *a, **k: ran.append(a) or type("R", (), dict(returncode=0)), DEVNULL=None, SubprocessError=subprocess.SubprocessError)); mod["say"] = said.append
+        def mem(free, available): mod["ram_free"] = lambda field="MemAvailable": (free if field == "MemFree" else available) << 30
+        mem(50, 60); mod["make_room"](40 << 30); mem(5, 41); mod["make_room"](40 << 30); mod["make_room"](0); self.assertEqual(ran, [])  # already free, or not there at all
+        mem(5, 58); mod["make_room"](40 << 30); self.assertEqual((len(ran), "40 GB" in said[0]), (1, True))
+    def test_room_is_really_taken(self):
+        mod = {"__name__": "okyloom", "__file__": ROOT + "/okyloom"}; exec(compile(open(ROOT + "/okyloom").read(), "okyloom", "exec"), mod)
+        self.assertEqual(subprocess.run([sys.executable, "-c", mod["ROOM"], str(64 << 20)]).returncode, 0)
     def test_gemma_from_ollama(self):
         s = lambda t: struct.pack("<Q", len(t)) + t.encode(); kv = lambda k, v: s(k) + struct.pack("<I", 8) + s(v)
         def write(name, *items): open(f"{self.d}/{name}.gguf", "wb").write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(items)) + b"".join(items))
