@@ -4,6 +4,7 @@
 #include "graph.cuh"
 #include "binbcast.cuh"
 #include "dsv4-hc.cuh"
+#include "internal-ops.cuh"
 #include "fp8.cuh"
 #include "gated_delta_net.cuh"
 #include "inkling2.cuh"
@@ -2133,6 +2134,9 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
 
     ggml_tensor * node = cgraph->nodes[i];
 
+    if (node->op == GGML_OP_CUSTOM) {
+        return ggml_cuda_internal_try_fuse(*cuda_ctx, cgraph, i);
+    }
     if (node->op == GGML_OP_RMS_NORM) {
         if (int n = ggml_cuda_try_fuse_hc_mix(cuda_ctx, cgraph, i)) {
             return n;

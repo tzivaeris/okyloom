@@ -48,3 +48,6 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+
+// fuse the internal ops starting at node i and return the number of nodes to skip
+int ggml_cuda_internal_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

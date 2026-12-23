@@ -532,12 +532,18 @@ static void ggml_cuda_internal_cache_assign(ggml_backend_cuda_context & ctx, ggm
         (uint32_t) dst->op_params[GGML_INTERNAL_OP_PARAMS + 3], (int) dst->op_params[GGML_INTERNAL_OP_PARAMS + 4]);
 }
 
+// the same missing rows of several tensors in one kernel: each kernel waits for the first bytes over the bus anew
+struct cache_fill_banks {
+    static constexpr int max = 4;
+    int          n;
+    const char * host[max];
+    char       * dst[max];
+    int64_t      row_size[max];
+};
+
 // few blocks: the source is read over the bus, more loads in flight do not make it faster
-static __global__ void cache_fill(
-        const int32_t * fills_ptr, const char * host_ptr, char * dst_ptr, const int n, const int64_t row_size) {
+static __global__ void cache_fill(const int32_t * fills_ptr, const cache_fill_banks banks, const int n) {
     const int32_t * GGML_CUDA_RESTRICT fills = fills_ptr;
-    const char    * GGML_CUDA_RESTRICT host  = host_ptr;
-    char          * GGML_CUDA_RESTRICT dst   = dst_ptr;
 
     ggml_cuda_pdl_lc();
     ggml_cuda_pdl_sync();
@@ -550,32 +556,36 @@ static __global__ void cache_fill(
         if (src_row < 0) {
             continue;
         }
-        const char * s = host + src_row*row_size;
-        char       * d = dst  + fills[k]*row_size;
+        const int32_t dst_row = fills[k];
+        for (int b = 0; b < banks.n; ++b) {
+            const int64_t row_size = banks.row_size[b];
+            const char * GGML_CUDA_RESTRICT s = banks.host[b] + src_row*row_size;
+            char       * GGML_CUDA_RESTRICT d = banks.dst[b]  + dst_row*row_size;
 
-        int64_t n_vec = 0;
-        if ((((uintptr_t) s | (uintptr_t) d) & 15) == 0) {
-            const int4 * s4 = (const int4 *) s;
-            int4       * d4 = (int4 *) d;
-            n_vec = row_size/16;
-            int64_t i = i0;
-            // several loads in flight
-            for (; i + 3*di < n_vec; i += 4*di) {
-                const int4 a0 = s4[i + 0*di];
-                const int4 a1 = s4[i + 1*di];
-                const int4 a2 = s4[i + 2*di];
-                const int4 a3 = s4[i + 3*di];
-                d4[i + 0*di] = a0;
-                d4[i + 1*di] = a1;
-                d4[i + 2*di] = a2;
-                d4[i + 3*di] = a3;
+            int64_t n_vec = 0;
+            if ((((uintptr_t) s | (uintptr_t) d) & 15) == 0) {
+                const int4 * s4 = (const int4 *) s;
+                int4       * d4 = (int4 *) d;
+                n_vec = row_size/16;
+                int64_t i = i0;
+                // several loads in flight
+                for (; i + 3*di < n_vec; i += 4*di) {
+                    const int4 a0 = s4[i + 0*di];
+                    const int4 a1 = s4[i + 1*di];
+                    const int4 a2 = s4[i + 2*di];
+                    const int4 a3 = s4[i + 3*di];
+                    d4[i + 0*di] = a0;
+                    d4[i + 1*di] = a1;
+                    d4[i + 2*di] = a2;
+                    d4[i + 3*di] = a3;
+                }
+                for (; i < n_vec; i += di) {
+                    d4[i] = s4[i];
+                }
             }
-            for (; i < n_vec; i += di) {
-                d4[i] = s4[i];
+            for (int64_t i = 16*n_vec + i0; i < row_size; i += di) {
+                d[i] = s[i];
             }
-        }
-        for (int64_t i = 16*n_vec + i0; i < row_size; i += di) {
-            d[i] = s[i];
         }
     }
 }
@@ -657,19 +667,31 @@ static void cache_join_fills(ggml_backend_cuda_context & ctx) {
     as.fills.clear();
 }
 
+static void cache_fill_add_bank(cache_fill_banks & banks, const ggml_tensor * op) {
+    const ggml_tensor * rows = op->src[1];
+    const char        * host = ggml_cuda_internal_cache_fill_host(op);
+    GGML_ASSERT(host != nullptr && banks.n < cache_fill_banks::max);
+    banks.host[banks.n]     = host;
+    banks.dst[banks.n]      = (char *) rows->data;
+    banks.row_size[banks.n] = rows->nb[op->op_params[GGML_INTERNAL_OP_PARAMS + 2]];
+    banks.n++;
+}
+
+static void cache_fill_launch(const cache_fill_banks & banks, const ggml_tensor * fills, cudaStream_t stream) {
+    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, stream);
+    ggml_cuda_kernel_launch(cache_fill, launch_params, (const int32_t *) fills->data, banks, (int) fills->ne[0]);
+}
+
 // the copies run on side streams next to the nodes after them, until a node takes the result of one of them:
 // the cached rows are read while the missing ones are copied, and the copies of a layer run next to each other
 static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
     ggml_cuda_internal_async & as = *ctx.internal_async;
     const ggml_tensor * rows = dst->src[1];
-    const int32_t       dim  = dst->op_params[GGML_INTERNAL_OP_PARAMS + 2];
-    const char        * host = ggml_cuda_internal_cache_fill_host(dst);
-    GGML_ASSERT(host != nullptr);
+    cache_fill_banks    banks = {};
+    cache_fill_add_bank(banks, dst);
 
     if (!cache_uses_side_streams()) {
-        const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
-        ggml_cuda_kernel_launch(cache_fill, launch_params,
-            (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+        cache_fill_launch(banks, dst, ctx.stream());
         return;
     }
 
@@ -686,9 +708,7 @@ static void ggml_cuda_internal_cache_fill(ggml_backend_cuda_context & ctx, ggml_
     as.fills.push_back(dst);
 
     // the result is the list, in place
-    const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_CACHE_FILL_BLOCKS), dim3(CUDA_CACHE_BLOCK_SIZE), 0, side);
-    ggml_cuda_kernel_launch(cache_fill, launch_params,
-        (const int32_t *) dst->data, host, (char *) rows->data, (int) dst->ne[0], (int64_t) rows->nb[dim]);
+    cache_fill_launch(banks, dst, side);
 }
 
 // ggml_internal_cache_book: the part of ggml_internal_cache_assign that its result does not need, in place on lru:
@@ -1124,6 +1144,38 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
     }
 #else
     GGML_UNUSED_VARS(ctx, node);
+#endif
+}
+
+// copies in a row with the same list, each takes the result of the one before: returns the number of nodes to skip
+int ggml_cuda_internal_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+    if (cache_uses_side_streams() || !cache_is_fill(cgraph->nodes[i])) {
+        return 0;
+    }
+    cache_fill_banks banks = {};
+    cache_fill_add_bank(banks, cgraph->nodes[i]);
+    int last = i;
+    for (int j = i + 1; j < cgraph->n_nodes && banks.n < cache_fill_banks::max; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(node)) {
+            continue;
+        }
+        if (!cache_is_fill(node) || (node->flags & GGML_TENSOR_FLAG_COMPUTE) == 0 || node->data != cgraph->nodes[i]->data ||
+                node->ne[0] != cgraph->nodes[i]->ne[0]) {
+            break;
+        }
+        cache_fill_add_bank(banks, node);
+        last = j;
+    }
+    if (last == i) {
+        return 0;
+    }
+    cache_fill_launch(banks, cgraph->nodes[i], ctx.stream());
+    return last - i;
+#else
+    GGML_UNUSED_VARS(ctx, cgraph, i);
+    return 0;
 #endif
 }
 

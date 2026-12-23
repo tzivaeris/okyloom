@@ -2740,6 +2740,11 @@ struct ggml_cuda_op_profile {
         if (dash != std::string::npos && key.find_first_not_of("0123456789", dash + 1) == std::string::npos) {
             key.resize(dash);
         }
+        for (size_t d = key.find('-'); d != std::string::npos; d = key.find('-', d + 1)) {
+            size_t e = d + 1;
+            while (e < key.size() && isdigit(key[e])) { ++e; }
+            if (e > d + 1) { key.erase(d, e - d); }
+        }
         entry & e = entries[key];
         e.ms += ms(t_last, t);
         e.n++;
@@ -2756,7 +2761,7 @@ struct ggml_cuda_op_profile {
             n   += e.n;
         }
         fprintf(stderr, "op profile: %.1f ms in %lld launches, %lld graphs, %.1f ms outside\n", sum, (long long) n, (long long) n_eval, ms_outside);
-        for (size_t i = 0; i < v.size() && i < 60; ++i) {
+        for (size_t i = 0; i < v.size() && i < 400; ++i) {
             fprintf(stderr, "op profile: %9.1f ms %7lld x %8.1f us  %s\n", v[i].second.ms, (long long) v[i].second.n, 1000*v[i].second.ms/v[i].second.n, v[i].first.c_str());
         }
         entries.clear();
