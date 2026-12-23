@@ -2008,6 +2008,123 @@ static int ggml_cuda_try_fuse_hc_weights(ggml_backend_cuda_context * cuda_ctx, g
     return idxs[3] - i;
 }
 
+// up to this many tokens a fused kernel with one warp per row is faster than the separate matrix products
+static constexpr int64_t CUDA_FEW_TOKENS = 8;
+
+static const ggml_tensor * ggml_cuda_skip_reshape(const ggml_tensor * t) {
+    while (t != nullptr && t->op == GGML_OP_RESHAPE) {
+        t = t->src[0];
+    }
+    return t;
+}
+
+// the hyper-connection mix of qwen4exp from its RMS_NORM to HC_PRE, returns the number of nodes or 0
+static int ggml_cuda_match_hc_mix(const ggml_cgraph * cgraph, int i, ggml_cuda_hc_mix & m) {
+    static const ggml_op ops[9] = { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_MUL_MAT, GGML_OP_SCALE, GGML_OP_MUL_MAT, GGML_OP_SCALE,
+                                    GGML_OP_UNARY, GGML_OP_MUL_MAT, GGML_OP_DSV4_HC_PRE };
+    ggml_tensor * nd[9];
+    int     idxs[16];
+    ggml_op ops_ext[16];
+    int     n    = 0;
+    int     outs[2];
+    for (int k = 0, j = i; k < 9; ++j) {
+        if (j >= cgraph->n_nodes || n == 16) {
+            return 0;
+        }
+        ggml_tensor * t = cgraph->nodes[j];
+        if (t->op == ops[k]) {
+            if (k == 3 || k == 8) {
+                outs[k/8] = j;
+            }
+            nd[k++] = t;
+        } else if (t->op != GGML_OP_RESHAPE) {
+            return 0;
+        }
+        idxs[n]      = j;
+        ops_ext[n++] = t->op;
+    }
+    const auto from = [](const ggml_tensor * t, const ggml_tensor * node) { return ggml_cuda_skip_reshape(t) == node; };
+    if (nd[1]->src[0] != nd[0] || !from(nd[2]->src[1], nd[1]) || nd[3]->src[0] != nd[2] || !from(nd[4]->src[1], nd[1]) ||
+            nd[5]->src[0] != nd[4] || nd[6]->src[0] != nd[5] || ggml_get_unary_op(nd[6]) != GGML_UNARY_OP_SILU || nd[7]->src[1] != nd[6] ||
+            !from(nd[8]->src[0], nd[1]) || !from(nd[8]->src[1], nd[7]) || ggml_get_op_params_i32(nd[8], 1) == 0 ||
+            ggml_get_op_params_f32(nd[3], 1) != 0.0f || ggml_get_op_params_f32(nd[5], 1) != 0.0f || nd[0]->ne[2] > CUDA_FEW_TOKENS) {
+        return 0;
+    }
+    if (!ggml_can_fuse_subgraph_ext(cgraph, idxs, n, ops_ext, outs, 2)) {
+        return 0;
+    }
+    m.x            = nd[0]->src[0];
+    m.gamma        = nd[1]->src[1];
+    m.w_inject     = nd[2]->src[0];
+    m.w_down       = nd[4]->src[0];
+    m.w_up         = nd[7]->src[0];
+    m.xn           = nd[1];
+    m.inject       = nd[3];
+    m.lo           = nd[6];
+    m.dst          = nd[8];
+    m.eps          = ggml_get_op_params_f32(nd[0], 0);
+    m.scale_inject = ggml_get_op_params_f32(nd[3], 0);
+    m.scale_lo     = ggml_get_op_params_f32(nd[5], 0);
+    return ggml_cuda_op_hc_mix_supported(m) ? n : 0;
+}
+
+static int ggml_cuda_try_fuse_hc_mix(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    ggml_cuda_hc_mix m;
+    const int n = ggml_cuda_match_hc_mix(cgraph, i, m);
+    if (n == 0) {
+        return 0;
+    }
+    // the first kernel writes xn (the norms), inject and lo, the second dst: none may overlap another one or what is read
+    const ggml_tensor * w[4] = { m.xn, m.inject, m.lo, m.dst };
+    for (int a = 0; a < 4; ++a) {
+        if (ggml_cuda_tensors_overlap(w[a], m.x)) {
+            return 0;
+        }
+        for (int b = a + 1; b < 4; ++b) {
+            if (ggml_cuda_tensors_overlap(w[a], w[b])) {
+                return 0;
+            }
+        }
+    }
+    ggml_cuda_op_hc_mix(*cuda_ctx, m);
+    return n - 1;
+}
+
+// MUL_MAT (one row) -> SIGMOID -> MUL -> ADD: the shared expert with its gate, added to the output of the experts
+static bool ggml_cuda_match_gated_add(const ggml_cgraph * cgraph, int i, const ggml_tensor *& y, const ggml_tensor *& base) {
+    if (cgraph->nodes[i]->op != GGML_OP_MUL_MAT || cgraph->nodes[i]->ne[0] != 1 || cgraph->nodes[i]->ne[1] > CUDA_FEW_TOKENS ||
+            !ggml_can_fuse_subgraph(cgraph, i, { GGML_OP_MUL_MAT, GGML_OP_UNARY, GGML_OP_MUL, GGML_OP_ADD }, { i + 3 })) {
+        return false;
+    }
+    const ggml_tensor * mm  = cgraph->nodes[i];
+    const ggml_tensor * sig = cgraph->nodes[i + 1];
+    const ggml_tensor * mul = cgraph->nodes[i + 2];
+    const ggml_tensor * add = cgraph->nodes[i + 3];
+    if (sig->src[0] != mm || ggml_get_unary_op(sig) != GGML_UNARY_OP_SIGMOID || mul->src[1] != sig) {
+        return false;
+    }
+    y    = mul->src[0];
+    base = add->src[0] == mul ? add->src[1] : add->src[0];
+    return base != mul && ggml_cuda_op_gated_add_supported(mm->src[0], mm->src[1], y, base, add);
+}
+
+static int ggml_cuda_try_fuse_gated_add(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
+    const ggml_tensor * y;
+    const ggml_tensor * base;
+    if (!ggml_cuda_match_gated_add(cgraph, i, y, base)) {
+        return 0;
+    }
+    const ggml_tensor * mm  = cgraph->nodes[i];
+    ggml_tensor *       dst = cgraph->nodes[i + 3];
+    // y and base are read at the position that is written
+    if (ggml_cuda_tensors_overlap(dst, mm->src[1]) || (y->data != dst->data && ggml_cuda_tensors_overlap(dst, y)) ||
+            (base->data != dst->data && ggml_cuda_tensors_overlap(dst, base))) {
+        return 0;
+    }
+    ggml_cuda_op_gated_add(*cuda_ctx, mm->src[0], mm->src[1], y, base, dst);
+    return 3;
+}
+
 // try and fuse nodes and return the number of nodes to skip
 int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, int i) {
     if (int n = ggml_cuda_try_fuse_inkling2(cuda_ctx, cgraph, i)) {
@@ -2015,6 +2132,17 @@ int ggml_cuda_try_fuse(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgrap
     }
 
     ggml_tensor * node = cgraph->nodes[i];
+
+    if (node->op == GGML_OP_RMS_NORM) {
+        if (int n = ggml_cuda_try_fuse_hc_mix(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
+    if (node->op == GGML_OP_MUL_MAT && node->ne[0] == 1) {
+        if (int n = ggml_cuda_try_fuse_gated_add(cuda_ctx, cgraph, i)) {
+            return n;
+        }
+    }
 
     if (node->op == GGML_OP_GET_ROWS) {
         if (int n = ggml_cuda_try_fuse_ssm_conv_hist(cuda_ctx, cgraph, i)) {
@@ -2653,6 +2781,23 @@ void ggml_cuda_fusion_add_alloc_deps(ggml_backend_cuda_context * cuda_ctx, ggml_
                 params->add_alloc_dep(params->user_data, const_cast<ggml_tensor *>(t), depth_mix.dst);
             }
             i += n - 1;
+            continue;
+        }
+
+        // Keep the low-rank rows of a fused hyper-connection mix until its output.
+        ggml_cuda_hc_mix hc_mix;
+        if (const int n = cgraph->nodes[i]->op == GGML_OP_RMS_NORM ? ggml_cuda_match_hc_mix(cgraph, i, hc_mix) : 0) {
+            params->add_alloc_dep(params->user_data, hc_mix.lo, hc_mix.dst);
+            i += n - 1;
+            continue;
+        }
+
+        // Keep the input of the shared expert's gate until the sum.
+        const ggml_tensor * gated_y;
+        const ggml_tensor * gated_base;
+        if (ggml_cuda_match_gated_add(cgraph, i, gated_y, gated_base)) {
+            params->add_alloc_dep(params->user_data, cgraph->nodes[i]->src[1], cgraph->nodes[i + 3]);
+            i += 3;
             continue;
         }
 

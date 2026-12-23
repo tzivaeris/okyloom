@@ -1,5 +1,6 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
+#include "common-reduce.cuh"
 #include "convert.cuh"
 #include "dsv4-hc.cuh"
 
@@ -426,4 +427,235 @@ void ggml_cuda_op_dsv4_hc_post(ggml_backend_cuda_context & ctx, ggml_tensor * ds
         default:
             GGML_ABORT("unsupported type: %s", ggml_type_name(dst->type));
     }
+}
+
+// 4 values per lane and load, so a warp reads 256 bytes of a BF16 row at a time
+static constexpr int HC_VPT   = 4;
+static constexpr int HC_STEP  = HC_VPT*WARP_SIZE;
+static constexpr int HC_BLOCK = 256;
+static constexpr int HC_UNROLL = 5;
+
+static __device__ __forceinline__ float hc_bf16(const uint32_t bits) {
+    return __uint_as_float(bits << 16);
+}
+
+static __device__ __forceinline__ float hc_dot4(const uint2 w, const float4 v) {
+    return hc_bf16(w.x & 0xFFFF)*v.x + hc_bf16(w.x >> 16)*v.y + hc_bf16(w.y & 0xFFFF)*v.z + hc_bf16(w.y >> 16)*v.w;
+}
+
+// every warp computes ROWS rows of w_down, followed by the rows of w_inject
+// the norm of a stream is one factor of its part of the dot products, so x is read only once
+template <int ROWS, int hc>
+static __global__ void hc_mix_down(
+        const float * x_ptr, const float * gamma_ptr, const nv_bfloat16 * w_down, const nv_bfloat16 * w_inject,
+        float * lo_ptr, float * inject_ptr, float * norm_ptr,
+        const int n_embd, const int n_lo, const int64_t sx1, const int64_t sx2, const int64_t sg1,
+        const int64_t sl1, const int64_t si1, const float eps, const float scale_lo, const float scale_inject) {
+    ggml_cuda_pdl_lc();
+    const int lane   = threadIdx.x % WARP_SIZE;
+    const int row0   = (blockIdx.x*(HC_BLOCK/WARP_SIZE) + threadIdx.x/WARP_SIZE)*ROWS;
+    const int n_rows = n_lo + hc;
+    if (row0 >= n_rows) {
+        return;
+    }
+    ggml_cuda_pdl_sync();
+
+    const float * x = x_ptr + blockIdx.y*sx2;
+
+    const uint2 * w[ROWS];
+    for (int r = 0; r < ROWS; ++r) {
+        const int row = min(row0 + r, n_rows - 1);
+        w[r] = (const uint2 *) (row < n_lo ? w_down + (int64_t) row*n_embd*hc : w_inject + (int64_t) (row - n_lo)*n_embd*hc);
+    }
+
+    float sum[ROWS] = {};
+    for (int s = 0; s < hc; ++s) {
+        const float4 * xs = (const float4 *) (x + s*sx1);
+        const float4 * gs = (const float4 *) (gamma_ptr + s*sg1);
+
+        float acc[ROWS] = {};
+        float sq = 0.0f;
+        for (int i = lane; i < n_embd/HC_VPT; i += HC_UNROLL*WARP_SIZE) {
+            // all loads first: the time is the latency of the memory, not its bandwidth, if a warp waits for each of them
+            uint2  wv[HC_UNROLL][ROWS];
+            float4 v[HC_UNROLL];
+            float4 g[HC_UNROLL];
+            for (int u = 0; u < HC_UNROLL; ++u) {
+                for (int r = 0; r < ROWS; ++r) {
+                    wv[u][r] = w[r][i + u*WARP_SIZE];
+                }
+                v[u] = xs[i + u*WARP_SIZE];
+                g[u] = gs[i + u*WARP_SIZE];
+            }
+            for (int u = 0; u < HC_UNROLL; ++u) {
+                sq += v[u].x*v[u].x + v[u].y*v[u].y + v[u].z*v[u].z + v[u].w*v[u].w;
+                const float4 vg = make_float4(v[u].x*g[u].x, v[u].y*g[u].y, v[u].z*g[u].z, v[u].w*g[u].w);
+                for (int r = 0; r < ROWS; ++r) {
+                    acc[r] += hc_dot4(wv[u][r], vg);
+                }
+            }
+        }
+        const float norm = rsqrtf(warp_reduce_sum(sq)/n_embd + eps);
+        for (int r = 0; r < ROWS; ++r) {
+            sum[r] += norm*warp_reduce_sum(acc[r]);
+            w[r]   += n_embd/HC_VPT;
+        }
+        if (row0 == 0 && lane == 0) {
+            norm_ptr[blockIdx.y*hc + s] = norm;
+        }
+    }
+
+    if (lane < ROWS && row0 + lane < n_rows) {
+        const int row = row0 + lane;
+        if (row < n_lo) {
+            const float v = scale_lo*sum[lane];
+            lo_ptr[blockIdx.y*sl1 + row] = v/(1.0f + expf(-v));
+        } else {
+            inject_ptr[blockIdx.y*si1 + row - n_lo] = scale_inject*sum[lane];
+        }
+    }
+}
+
+// every warp computes n_embd/n_warps values of dst: per stream one row of w_up, the sigmoid of its product with lo gates xn
+template <int hc, int n_loads>
+static __global__ void hc_mix_up(
+        const float * x_ptr, const float * gamma_ptr, const nv_bfloat16 * w_up, const float * lo_ptr, const float * norm_ptr, float * dst_ptr,
+        const int n_embd, const int64_t sx1, const int64_t sx2, const int64_t sg1,
+        const int64_t sl1, const int64_t sd1, const float scale) {
+    constexpr int n_lo = n_loads*2*WARP_SIZE;
+
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int lane    = threadIdx.x % WARP_SIZE;
+    const int warp    = blockIdx.x*(HC_BLOCK/WARP_SIZE) + threadIdx.x/WARP_SIZE;
+    const int n_warps = gridDim.x*(HC_BLOCK/WARP_SIZE);
+
+    const float * x    = x_ptr    + blockIdx.y*sx2;
+    const float * norm = norm_ptr + blockIdx.y*hc;
+
+    float2 lo[n_loads];
+    for (int l = 0; l < n_loads; ++l) {
+        lo[l] = ((const float2 *) (lo_ptr + blockIdx.y*sl1))[l*WARP_SIZE + lane];
+    }
+
+    for (int i0 = warp; i0 < n_embd; i0 += n_warps) {
+        uint32_t w[hc][n_loads];
+        float    xv[hc];
+        for (int s = 0; s < hc; ++s) {
+            const uint32_t * row = (const uint32_t *) (w_up + (int64_t) (s*n_embd + i0)*n_lo) + lane;
+            for (int l = 0; l < n_loads; ++l) {
+                w[s][l] = row[l*WARP_SIZE];
+            }
+            xv[s] = x[s*sx1 + i0]*gamma_ptr[s*sg1 + i0];
+        }
+        float sum = 0.0f;
+        for (int s = 0; s < hc; ++s) {
+            float acc = 0.0f;
+            for (int l = 0; l < n_loads; ++l) {
+                acc += hc_bf16(w[s][l] & 0xFFFF)*lo[l].x + hc_bf16(w[s][l] >> 16)*lo[l].y;
+            }
+            sum += xv[s]*norm[s]/(1.0f + expf(-warp_reduce_sum(acc)));
+        }
+        if (lane == 0) {
+            dst_ptr[blockIdx.y*sd1 + i0] = scale*sum;
+        }
+    }
+}
+
+void ggml_cuda_op_hc_mix(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix & m) {
+    const int n_embd   = m.x->ne[0];
+    const int hc       = m.x->ne[1];
+    const int n_tokens = m.x->ne[2];
+    const int n_lo     = m.w_down->ne[1];
+
+    constexpr int rows    = 2;
+    constexpr int n_warps = HC_BLOCK/WARP_SIZE;
+
+    const int64_t sx1 = m.x->nb[1]/sizeof(float);
+    const int64_t sx2 = m.x->nb[2]/sizeof(float);
+    const int64_t sg1 = m.gamma->nb[1]/sizeof(float);
+    const int64_t sl1 = m.lo->nb[1]/sizeof(float);
+
+    const dim3 block_dims(HC_BLOCK, 1, 1);
+    const dim3 grid_down((n_lo + hc + rows*n_warps - 1)/(rows*n_warps), n_tokens, 1);
+    const dim3 grid_up((n_embd + 8*n_warps - 1)/(8*n_warps), n_tokens, 1);
+
+    ggml_cuda_kernel_launch(hc_mix_down<rows, DSV4_HC>, ggml_cuda_kernel_launch_params(grid_down, block_dims, 0, ctx.stream()),
+            (const float *) m.x->data, (const float *) m.gamma->data, (const nv_bfloat16 *) m.w_down->data, (const nv_bfloat16 *) m.w_inject->data,
+            (float *) m.lo->data, (float *) m.inject->data, (float *) m.xn->data,
+            n_embd, n_lo, sx1, sx2, sg1, sl1, (int64_t) (m.inject->nb[1]/sizeof(float)), m.eps, m.scale_lo, m.scale_inject);
+    ggml_cuda_kernel_launch(hc_mix_up<DSV4_HC, 5>, ggml_cuda_kernel_launch_params(grid_up, block_dims, 0, ctx.stream()),
+            (const float *) m.x->data, (const float *) m.gamma->data, (const nv_bfloat16 *) m.w_up->data, (const float *) m.lo->data,
+            (const float *) m.xn->data, (float *) m.dst->data,
+            n_embd, sx1, sx2, sg1, sl1, (int64_t) (m.dst->nb[1]/sizeof(float)), ggml_get_op_params_f32(m.dst, 0));
+}
+
+static __global__ void gated_add(
+        const nv_bfloat16 * w_ptr, const float * x_ptr, const float * y_ptr, const float * base_ptr, float * dst_ptr,
+        const int n_x, const int n, const int64_t sx1, const int64_t sy1, const int64_t sb1, const int64_t sd1) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    const int      lane = threadIdx.x % WARP_SIZE;
+    const uint2  * w    = (const uint2 *) w_ptr;
+    const float4 * x    = (const float4 *) (x_ptr + blockIdx.y*sx1);
+
+    float acc = 0.0f;
+    for (int i = lane; i < n_x/HC_VPT; i += HC_UNROLL*WARP_SIZE) {
+        uint2  wv[HC_UNROLL];
+        float4 xv[HC_UNROLL];
+        for (int u = 0; u < HC_UNROLL; ++u) {
+            wv[u] = w[i + u*WARP_SIZE];
+            xv[u] = x[i + u*WARP_SIZE];
+        }
+        for (int u = 0; u < HC_UNROLL; ++u) {
+            acc += hc_dot4(wv[u], xv[u]);
+        }
+    }
+    const float gate = 1.0f/(1.0f + expf(-warp_reduce_sum(acc)));
+
+    for (int i = blockIdx.x*blockDim.x + threadIdx.x; i < n; i += gridDim.x*blockDim.x) {
+        dst_ptr[blockIdx.y*sd1 + i] = base_ptr[blockIdx.y*sb1 + i] + y_ptr[blockIdx.y*sy1 + i]*gate;
+    }
+}
+
+void ggml_cuda_op_gated_add(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,
+        const ggml_tensor * y, const ggml_tensor * base, ggml_tensor * dst) {
+    const int n = dst->ne[0];
+    const dim3 grid_dims((n + HC_BLOCK - 1)/HC_BLOCK, dst->ne[1], 1);
+    ggml_cuda_kernel_launch(gated_add, ggml_cuda_kernel_launch_params(grid_dims, dim3(HC_BLOCK, 1, 1), 0, ctx.stream()),
+            (const nv_bfloat16 *) w->data, (const float *) x->data, (const float *) y->data, (const float *) base->data, (float *) dst->data,
+            (int) x->ne[0], n, (int64_t) (x->nb[1]/sizeof(float)), (int64_t) (y->nb[1]/sizeof(float)),
+            (int64_t) (base->nb[1]/sizeof(float)), (int64_t) (dst->nb[1]/sizeof(float)));
+}
+
+bool ggml_cuda_op_hc_mix_supported(const ggml_cuda_hc_mix & m) {
+    const int64_t n_embd = m.x->ne[0];
+    const int64_t hc     = m.x->ne[1];
+    const int64_t n_lo   = m.w_down->ne[1];
+    for (const ggml_tensor * t : { m.x, m.gamma, (const ggml_tensor *) m.xn, (const ggml_tensor *) m.inject, (const ggml_tensor *) m.lo, (const ggml_tensor *) m.dst }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t)) {
+            return false;
+        }
+    }
+    for (const ggml_tensor * t : { m.w_inject, m.w_down, m.w_up }) {
+        if (t->type != GGML_TYPE_BF16 || !ggml_is_contiguous(t) || !ggml_is_matrix(t)) {
+            return false;
+        }
+    }
+    return hc == DSV4_HC && m.x->ne[3] == 1 && n_embd % (HC_UNROLL*HC_STEP) == 0 && n_lo == 5*2*WARP_SIZE &&
+        m.gamma->ne[0] == n_embd && m.gamma->ne[1] == hc && ggml_nelements(m.gamma) == n_embd*hc &&
+        m.w_down->ne[0] == n_embd*hc && m.w_inject->ne[0] == n_embd*hc && m.w_inject->ne[1] == hc &&
+        m.w_up->ne[0] == n_lo && m.w_up->ne[1] == n_embd*hc;
+}
+
+bool ggml_cuda_op_gated_add_supported(const ggml_tensor * w, const ggml_tensor * x, const ggml_tensor * y, const ggml_tensor * base, const ggml_tensor * dst) {
+    for (const ggml_tensor * t : { x, y, base, dst }) {
+        if (t->type != GGML_TYPE_F32 || !ggml_is_contiguous(t) || !ggml_is_matrix(t)) {
+            return false;
+        }
+    }
+    return w->type == GGML_TYPE_BF16 && ggml_is_contiguous(w) && ggml_nelements(w) == x->ne[0] && x->ne[0] % (HC_UNROLL*HC_STEP) == 0 &&
+        ggml_are_same_shape(y, dst) && ggml_are_same_shape(base, dst) && x->ne[1] == dst->ne[1];
 }

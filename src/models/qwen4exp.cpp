@@ -432,6 +432,12 @@ llama_model_qwen4exp::graph::build_hc_mix(
         inject = ggml_view_2d(ctx0, lo_inject, hc, nt, lo_inject->nb[1], ggml_row_size(lo_inject->type, n_lo));
         cb(inject, "hc_inject", il);
     } else {
+        if (w_inject) {
+            // in front of the down projection, so that a backend can compute both in one kernel
+            inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
+            cb(inject, "hc_inject", il);
+            ggml_build_forward_expand(gf, inject);
+        }
         lo = ggml_scale(ctx0, build_lora_mm(w_down, xn), 1.0f / (float) hc);
     }
     lo = ggml_silu(ctx0, lo);
@@ -462,11 +468,6 @@ llama_model_qwen4exp::graph::build_hc_mix(
         mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);
     }
     cb(mixed, "hc_mixed", il);
-
-    if (!w_down_inject && w_inject) {
-        inject = ggml_scale(ctx0, build_lora_mm(w_inject, xn), 1.0f / (float) hc);
-        cb(inject, "hc_inject", il);
-    }
 
     return { mixed, inject };
 }
