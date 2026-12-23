@@ -35,6 +35,10 @@ If you have one of the untested cards, a speed run and a short report in an issu
 
 ## Start a model
 
+On an RX 7000 card, take the ready archive from the [releases](https://github.com/tzivaeris/okyloom/releases), unpack it and run
+`./okyloom check`: ROCm is inside, nothing is installed on the system. Or let [Eidoloom Studio](https://github.com/tzivaeris/eidoloom-studio),
+a coding agent in the browser, install and start it: Account & settings → Tools & setup → Okyloom.
+
 ```bash
 ./okyloom serve model.gguf -c 40960      # an OpenAI-compatible server on http://127.0.0.1:9931
 ./okyloom plan model.gguf                # what it would start, and why
@@ -55,10 +59,11 @@ If you have one of the untested cards, a speed run and a short report in an issu
 ## Speed
 
 RX 7900 XTX, 22 and 23 December 2026, `okyloom serve` with nothing set by hand against Ollama 0.40.21, the same model
-files, thinking off where the model allows it. New code in tokens a second, then the writing speed of five edits of a
-110-line module against Ollama's. Every edited module was run against its tests, and all passed (`bench/edits.py`).
+files, thinking off where the model allows it. The first two columns are tokens a second while the model writes a new
+program from nothing. The others are five edits of an existing 110-line file, and how many times faster than Ollama
+Okyloom writes each. Every edited file was run against its tests, and all passed (`bench/edits.py`).
 
-| Model | New code: Ollama | Okyloom | One constant renamed | Only the changed function | Types and docstrings | A name changed everywhere | Rewritten as a class |
+| Model | Ollama, new program (tok/s) | Okyloom, new program (tok/s) | Edit: one constant renamed | Edit: only the changed function | Edit: types and docstrings | Edit: a name changed everywhere | Edit: rewritten as a class |
 |---|---|---|---|---|---|---|---|
 | Qwen4 35B-A3B | 76 | 89 | 4.9x | 2.0x | 1.9x | 1.3x | 1.2x |
 | Qwen3.6 35B-A3B | 179 | 238 | 2.9x | 1.7x | 1.5x | 1.2x | 1.2x |
@@ -74,16 +79,13 @@ files, thinking off where the model allows it. New code in tokens a second, then
 - Reading long prompts is about even, from 6% slower to 11% faster.
 - Not yet compared with llama.cpp on Vulkan or with Lemonade.
 
-Larger than the card, with 64 GB of RAM:
+Larger than the card, with 64 GB of RAM, in tokens a second:
 
-| Model | New code | Edits | Reading 32K |
+| Model | Writing a new program | Editing a file | Reading a 32K prompt |
 |---|---|---|---|
 | Mistral 5 Nano 95B-A7B Q4 (53 GB) | 46 | 51 to 79 | 1960 |
 | Qwen3.8-Flash-Next 125B IQ3_XXS (76 GB), alone | 43 | 41 to 82 | 1680 |
 | the same with its MTP drafter (`-md`, `--spec-draft-n-max 5 --spec-draft-p-min 0.5`) | 71 | 78 to 85 | 1710 |
-| the same on Strata, for comparison | **100** | **131 to 147** | **2830** |
-
-[Strata](https://github.com/Niko1221/Strata) is made for Qwen3.8-Flash-Next and is still clearly faster there.
 
 Reading a model larger than the card gained 23 to 30% on 2026-12-23: the experts of the next step are uploaded while the card computes
 the current one. It applies to prompts of about 1,400 tokens and more. The edits in this table were measured before that change.
