@@ -99,6 +99,10 @@ def choose(path, given, vram):
     add("base", ["-ctk", "q8_0"], "the chat's memory takes half the room", "-ctk", "--cache-type-k")
     add("base", ["-ctv", "q8_0"], "the chat's memory takes half the room", "-ctv", "--cache-type-v")
     add("base", ["-np", "1"], "the whole context for one chat at a time", "-np", "--parallel")
+    if arch == "gemma4" and info.get("tokenizer.ggml.model") == "llama":  # Ollama's files name another tokenizer than the one they hold
+        add("base", ["--override-kv", "tokenizer.ggml.model=str:gemma4,tokenizer.ggml.add_space_prefix=bool:false"], "the file names the wrong tokenizer", "--override-kv")
+    if arch == "gemma4" and "tokenizer.chat_template" not in info:
+        add("base", ["--jinja", "--chat-template-file", os.path.join(HERE, "models", "templates", "google-gemma-4-31B-it.jinja")], "the file has no chat template", "--chat-template-file", "--chat-template")
     margin = 2048 if vram >= 15 << 30 else 1536
     add("base", ["-fitt", str(margin)], "room left on the card: a full card falls to about 1 token a second", "-fitt", "--fit-target")
     if experts:

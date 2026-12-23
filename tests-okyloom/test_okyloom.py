@@ -70,6 +70,12 @@ class Okyloom(unittest.TestCase):
         self.assertNotIn("-lm", self.plan("fits").stdout); self.assertIn("-lm none", self.plan("big").stdout); self.assertNotIn("-lm none", self.plan("big", "-lm", "mmap").stdout)
         gguf(self.d + "/big-00001-of-00002.gguf", {"blk.0.ffn_up_exps.weight": 25 * G}, expert_count=8); gguf(self.d + "/big-00002-of-00002.gguf", {"blk.1.ffn_up_exps.weight": 25 * G})
         self.assertIn("-lm mmap", self.plan("big-00001-of-00002").stdout)
+    def test_gemma_from_ollama(self):
+        s = lambda t: struct.pack("<Q", len(t)) + t.encode(); kv = lambda k, v: s(k) + struct.pack("<I", 8) + s(v)
+        def write(name, *items): open(f"{self.d}/{name}.gguf", "wb").write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(items)) + b"".join(items))
+        write("ollama", kv("general.architecture", "gemma4"), kv("tokenizer.ggml.model", "llama")); write("good", kv("general.architecture", "gemma4"), kv("tokenizer.ggml.model", "gemma4"), kv("tokenizer.chat_template", "x"))
+        out = self.plan("ollama").stdout; self.assertIn("tokenizer.ggml.model=str:gemma4", out); template = out.split("--chat-template-file ")[1].split()[0]; self.assertTrue(os.path.isfile(template), template)
+        out = self.plan("good").stdout; self.assertNotIn("override", out); self.assertNotIn("chat-template", out)
     def test_given_drafter(self):
         out = self.plan("moe", "-md", "x.gguf").stdout; self.assertIn("--spec-draft-n-ubatch 512", out); self.assertNotIn("ngram", out)
     def test_given_wins(self):

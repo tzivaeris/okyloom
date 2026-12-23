@@ -44,6 +44,7 @@ If you have one of the untested cards, a speed run and a short report in an issu
 
 - **Drafting, on by itself.** Text the model has already seen is drafted and only checked, which speeds up returning an
   edited file. A model with its own drafting head (Qwen3.6, Qwen3.8) uses that too.
+- **RAM.** The experts of a model larger than the card are locked in RAM only when 16 GB stay free for everything else.
 - **Room left on the card.** 2 GB on cards of 16 GB and more. With llama.cpp's 1 GB, Mistral 5 Nano filled a 24 GB card
   after a long prompt and fell from about 40 tok/s to 1 or less, in 3 of 3 runs (`bench/slowdown.py`).
 - **A start that gets stuck is tried again.** With no sign of progress for 60 seconds the server is stopped and started
@@ -51,36 +52,36 @@ If you have one of the untested cards, a speed run and a short report in an issu
 
 ## Speed
 
-RX 7900 XTX, 22 December 2026, against Ollama 0.40.21 with the same model files, thinking off (Inkling could not turn it
-off fully), median of three rounds, tokens a second:
+RX 7900 XTX, 22 and 23 December 2026, `okyloom serve` with nothing set by hand against Ollama 0.40.21, the same model
+files, thinking off where the model allows it. New code in tokens a second, then the writing speed of five edits of a
+110-line module against Ollama's. Every edited module was run against its tests, and all passed (`bench/edits.py`).
 
-| Model | New code: Ollama | Okyloom | Edited file: Ollama | Okyloom |
-|---|---|---|---|---|
-| Qwen4 35B-A3B Q4 | 76 | 84 | 76 | **547** |
-| Qwen3.6 35B-A3B Q4 | 179 | **222** | 182 | **706** |
-| Muse Glimmer 28B Q4 | 37 | 38 | 37 | **323** |
-| Inkling 2 Mini 26B IQ4 | 49 | 53 | 48 | **116** |
-| Qwen3.8 27B Q4 | 95 | 98 | 114 | **313** |
-| Mistral 5 Nano 95B-A7B Q4 | not available | 46 | not available | 103 |
+| Model | New code: Ollama | Okyloom | One constant renamed | Only the changed function | Types and docstrings | A name changed everywhere | Rewritten as a class |
+|---|---|---|---|---|---|---|---|
+| Qwen4 35B-A3B | 76 | 89 | 4.9x | 2.0x | 1.9x | 1.3x | 1.2x |
+| Qwen3.6 35B-A3B | 179 | 238 | 2.9x | 1.7x | 1.5x | 1.2x | 1.2x |
+| Muse Glimmer 28B | 37 | 40 | 5.0x | 1.8x | 1.8x | 1.4x | 1.1x |
+| Inkling 2 Mini 26B | 49 | 57 | 3.0x | 1.5x | 1.7x | 2.3x | 1.2x |
+| Gemma 4 31B | 32 | 34 | 5.6x | 2.2x | 1.7x | 1.5x | 1.1x |
+| Qwen3.8 27B | 95 | 101 | 2.1x | 1.3x | 1.1x | **0.9x** | **0.98x** |
 
-That edited file is 110 lines returned with one word changed, the best case for drafting. The more an edit changes, the
-less it gains. Writing speed against Ollama on five edits of a module, two rounds, every answer run against tests
-(`bench/edits.py`):
+- The gain comes from drafting text that the model has already read, so it is large when little changes and small when
+  much does. The drafting is llama.cpp's; Okyloom turns it on, starts with short drafts and lets them grow.
+- Okyloom's numbers are from one round after the last changes, Ollama's from two (Gemma 4: one). Rounds before that
+  agreed within a few percent.
+- Reading long prompts is about even, from 6% slower to 11% faster.
+- Not yet compared with llama.cpp on Vulkan or with Lemonade.
 
-| Model | One constant renamed | Only the changed function | Types and docstrings | A name changed everywhere | Rewritten as a class |
-|---|---|---|---|---|---|
-| Qwen4 35B-A3B | 4.8x | 1.8x | 1.6x | 1.2x | 1.1x |
-| Qwen3.6 35B-A3B | 3.0x | 1.7x | 1.4x | 1.2x | 1.2x |
-| Muse Glimmer 28B | 4.6x | 1.7x | 1.6x | 1.2x | 1.05x |
-| Inkling 2 Mini 26B | 3.1x | 1.4x | 1.5x | 2.1x | 1.1x |
-| Qwen3.8 27B | 2.2x | 1.3x | 1.1x | **0.9x** | **0.96x** |
+Larger than the card, with 64 GB of RAM:
 
-Qwen3.8-Flash-Next (125B, IQ3_XXS, 76 GB) runs, at about 36 tok/s of new code and 1300 tok/s of reading. Strata, an
-engine made for that model, writes about 100 and reads 2300 to 2800 with its own drafter on the same card and file: use
-Strata for it today.
+| Model | New code | Edits | Reading 32K |
+|---|---|---|---|
+| Mistral 5 Nano 95B-A7B Q4 (53 GB) | 46 | 51 to 79 | 1580 |
+| Qwen3.8-Flash-Next 125B IQ3_XXS (76 GB), alone | 43 | 41 to 82 | 1350 |
+| the same with its MTP drafter (`-md`, `--spec-draft-n-max 5 --spec-draft-p-min 0.5`) | 74 | 78 to 85 | 1340 |
+| the same on Strata, for comparison | **100** | **131 to 147** | **2830** |
 
-Reading long prompts is about even. Not yet compared with llama.cpp on Vulkan, Lemonade or Strata. The drafting itself is
-llama.cpp's; Okyloom turns it on and picks its settings. Repeat it with `bench/full.py`.
+[Strata](https://github.com/Niko1221/Strata) is made for Qwen3.8-Flash-Next and is still clearly faster there.
 
 ## What works today
 
@@ -96,11 +97,13 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
 
   For RDNA4 use the `gfx120X-all` index, for RDNA2 `gfx103X-all`, for RDNA3.5 `gfx1151` (or `gfx1150`), and pass the
   card's target to `build.sh` (these builds are not yet tried).
-- Checked before each release (`bench/smoke.py`): every model answers four questions with known answers. Passing now:
-  Mistral 5 Nano, Qwen4 35B-A3B, Qwen3.6 35B-A3B, Qwen3.8 27B, Muse Glimmer 28B and Inkling 2 Mini.
-- Not yet: Gemma 4 31B from Ollama's own file, which holds the vision part in the same GGUF.
-- Mixture-of-experts models larger than the card: Mistral 5 Nano (95B-A7B, Q4, 53 GB) with 64 GB of RAM writes 40 to 46
-  tok/s and reads about 1600, without locking RAM.
+- Checked before each release (`bench/smoke.py`): every model answers four questions with known answers when started by
+  `okyloom serve`. Passing now: Mistral 5 Nano, Qwen4 35B-A3B, Qwen3.6 35B-A3B, Qwen3.8 27B, Muse Glimmer 28B, Inkling 2
+  Mini, Qwen3.8-Flash-Next and Gemma 4 31B (text only, also from Ollama's file).
+- The expert cache's lookup on the device, which llama.cpp has for NVIDIA only: ported to RDNA, 21 of 21 of llama.cpp's
+  own checks of these kernels pass. About 8% faster writing for Qwen3.8-Flash-Next.
+- HIP graphs, 8% faster writing. ROCm 7 loses about 0.7 MB of the card with each request while they are on, so no new
+  ones are made once less than 1 GB is free.
 
 ## Next
 

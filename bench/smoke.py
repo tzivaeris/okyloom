@@ -1,19 +1,19 @@
 #!/usr/bin/env python3
-"""Does every model answer? Run before any measurement and any release. For each GGUF: start, a sum and a fact with a known
+"""Does every model answer when started by the okyloom command with nothing set by hand? Run before any measurement and any release. For each GGUF: start, a sum and a fact with a known
 answer, a code request, a 3K-token prompt with a word to find; no kernel error in the log, and no request over 60 s.
 usage: smoke.py MODELS.json [names...]   exit code 1 when a model fails"""
 import json, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import full, speed
+import edits, speed
 
 def check(m, extra):
-    log = m["log"].replace(".log", "-full.log"); at = os.path.getsize(log) if os.path.exists(log) else 0
+    log = m["log"].replace(".log", "-edits.log"); at = os.path.getsize(log) if os.path.exists(log) else 0
     end, seen = None, []
     try:
-        ask, end = full.okyloom(m, extra)
+        ask, end = edits.okyloom(m, extra)
         def t(name, text, n, good):
-            t0 = time.time(); r = ask(text, n); ok = good(r["text"]) and time.time() - t0 < 60
-            seen.append((name, ok, r["write"], "" if ok else r["text"][:160]))
+            t0 = time.time(); r, body = ask(text, n); ok = good(body) and time.time() - t0 < 60
+            seen.append((name, ok, r["write"], "" if ok else body[:160]))
         t("sum", "What is 17 + 25? Answer with the number only.", 300, lambda s: "42" in s)
         t("fact", "What is the capital of Greece? One word.", 300, lambda s: "athens" in s.lower())
         t("code", "Write a Python function add(a, b) that returns their sum. Code only.", 500, lambda s: "def add" in s and "return" in s)
@@ -30,7 +30,7 @@ if __name__ == "__main__":
     fine = True
     for m in json.load(open(sys.argv[1])):
         if sys.argv[2:] and m["name"] not in sys.argv[2:]: continue
-        for extra in [[]] + ([["--spec-type", "draft-mtp", "--spec-draft-n-max", str(m["mtp"])]] if m.get("mtp") else []):
+        for extra in ([],):
             seen = check(m, extra); ok = all(s[1] for s in seen); fine &= ok
-            print("PASS" if ok else "FAIL", m["name"], "mtp" if extra else "", [s if not s[1] else (s[0], s[2]) for s in seen], flush=True)
+            print("PASS" if ok else "FAIL", m["name"], [s if not s[1] else (s[0], s[2]) for s in seen], flush=True)
     sys.exit(0 if fine else 1)

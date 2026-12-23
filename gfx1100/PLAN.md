@@ -34,3 +34,16 @@ correct output (the same text at temperature 0 on a fixed prompt set); and befor
 
 ## Licence
 llama.cpp is MIT; its LICENSE stays. Our changes are MIT too.
+
+## What the profile of Qwen3.8-Flash-Next says (2026-12-23)
+
+`GGML_CUDA_OP_PROFILE`, RX 7900 XTX, IQ3_XXS, 14 GB of experts cached:
+
+- **Writing** is bound by the number of kernels, not by their work or by missing experts: about 2200 launches a token, most of them 20 us
+  with a wait after each. With every expert on the card a token would still take 22.5 ms. Next: fuse the shared expert (gate, up, GLU,
+  down, its gate, sigmoid, product, sum: 8 launches a layer) and the hyper-connection gates.
+- **With a drafter** the missing experts do matter: 4 to 6 tokens at a time ask for more of them, and the device copies them at about 15 GiB/s
+  while the link does 20 to 26. Computing part of them on the CPU needs the host calls, which are still off for HIP.
+- **Reading** 16K tokens takes 13 s, of which 4 s wait for experts to be uploaded. Next: upload the experts of the next layer while this one
+  is computed, which needs a second buffer in the scheduler.
+- HIP graphs: find what ROCm keeps after a graph is destroyed, or update graphs in place.

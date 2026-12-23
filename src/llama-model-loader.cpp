@@ -1581,6 +1581,18 @@ void llama_model_loader::done_getting_tensors(bool partial) const {
     if (n_created > n_tensors) {
         throw std::runtime_error(format("%s: too many tensors created; expected %d, got %d", __func__, n_tensors, n_created));
     }
+    // a file that also holds the vision or audio encoder of the model (e.g. the ones of Ollama): its tensors belong to the projector, not to the text model
+    int n_encoder = 0;
+    for (const auto & it : weights_map) {
+        const std::string & name = it.first;
+        if (created.count(name) == 0 && (name.rfind("v.", 0) == 0 || name.rfind("a.", 0) == 0 || name.rfind("mm.", 0) == 0)) {
+            n_encoder++;
+        }
+    }
+    if (n_encoder > 0 && n_created + n_encoder == n_tensors) {
+        LLAMA_LOG_WARN("%s: %d tensors of a vision or audio encoder are not used\n", __func__, n_encoder);
+        partial = true;
+    }
     if (n_created < n_tensors) {
         if (!partial) {
             throw std::runtime_error(format("%s: wrong number of tensors; expected %d, got %d", __func__, n_tensors, n_created));
