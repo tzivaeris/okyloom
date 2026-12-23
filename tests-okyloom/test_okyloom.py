@@ -18,11 +18,14 @@ class H(http.server.BaseHTTPRequestHandler):
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[sys.argv.index("--port") + 1])), H).serve_forever()
 '''
 
-def gguf(path, **meta):
+def gguf(path, tensors={}, **meta):
     s = lambda t: struct.pack("<Q", len(t)) + t.encode()
     items = [s("general.architecture") + struct.pack("<I", 8) + s("toy"), s("tokenizer.tokens") + struct.pack("<IIQ", 9, 8, 2) + s("a") + s("b")]
     items += [s("toy." + k) + struct.pack("<II", 4, v) for k, v in meta.items()]
-    with open(path, "wb") as f: f.write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(items)) + b"".join(items))
+    infos, at = [], 0
+    for name, size in tensors.items(): infos.append(s(name) + struct.pack("<IQIQ", 1, size, 24, at)); at += size
+    with open(path, "wb") as f:
+        f.write(b"GGUF" + struct.pack("<IQQ", 3, len(infos), len(items)) + b"".join(items + infos)); f.truncate((f.tell() + 31) // 32 * 32 + at)
 
 def free_port():
     with socket.socket() as s: s.bind(("127.0.0.1", 0)); return s.getsockname()[1]
@@ -60,6 +63,15 @@ class Okyloom(unittest.TestCase):
         self.assertIn("-fitt 2048", out); self.assertIn("--spec-type ngram-mod", out); self.assertNotIn("moe", out)
         self.assertIn("draft-mtp,ngram-mod --spec-draft-n-max 4", self.plan("mtp").stdout)
         moe = self.plan("moe").stdout; self.assertIn("--spec-draft-n-max 2", moe); self.assertIn("--moe-cache-fit", moe)
+    def test_larger_than_the_card(self):
+        G = 1 << 30; open(self.d + "/mem", "w").write("MemAvailable: %d kB\n" % (58 << 20)); self.env["OKYLOOM_MEMINFO"] = self.d + "/mem"
+        gguf(self.d + "/fits.gguf", {"blk.0.ffn_up_exps.weight": 15 * G, "per_layer_token_embd.weight": 20 * G, "output.weight": G}, expert_count=8)
+        gguf(self.d + "/big.gguf", {"blk.0.ffn_up_exps.weight": 40 * G, "output.weight": G}, expert_count=8)
+        self.assertNotIn("-lm", self.plan("fits").stdout); self.assertIn("-lm none", self.plan("big").stdout); self.assertNotIn("-lm none", self.plan("big", "-lm", "mmap").stdout)
+        gguf(self.d + "/big-00001-of-00002.gguf", {"blk.0.ffn_up_exps.weight": 25 * G}, expert_count=8); gguf(self.d + "/big-00002-of-00002.gguf", {"blk.1.ffn_up_exps.weight": 25 * G})
+        self.assertIn("-lm mmap", self.plan("big-00001-of-00002").stdout)
+    def test_given_drafter(self):
+        out = self.plan("moe", "-md", "x.gguf").stdout; self.assertIn("--spec-draft-n-ubatch 512", out); self.assertNotIn("ngram", out)
     def test_given_wins(self):
         out = self.plan("mtp", "-fitt", "512", "--spec-type=none", "-ctk", "f16", "--port", "7").stdout
         self.assertNotIn("2048", out); self.assertNotIn("draft-mtp", out); self.assertEqual(out.count("-ctk"), 1); self.assertEqual(out.count("--port"), 1)

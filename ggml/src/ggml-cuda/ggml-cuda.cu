@@ -89,6 +89,7 @@
 #include <mutex>
 #include <cstdarg>
 #include <cstdio>
+#include <chrono>
 #include <cstdlib>
 #include <string>
 #include <vector>
@@ -2659,6 +2660,81 @@ static void ggml_cuda_graph_launch_chunk(ggml_backend_cuda_context * cuda_ctx, g
 }
 #endif // USE_CUDA_GRAPH
 
+// GGML_CUDA_OP_PROFILE=<file>: wait for the device after every node and add up the time by operation and tensor name (without the layer number)
+// the table is written to stderr and starts again when <file> exists, <file> is then removed
+// waiting makes the graph slower, so the times compare operations and do not add up to the normal time
+struct ggml_cuda_op_profile {
+    struct entry { double ms = 0; int64_t n = 0; };
+    using clock = std::chrono::steady_clock;
+
+    const char * path = getenv("GGML_CUDA_OP_PROFILE");
+    std::map<std::string, entry> entries;
+    clock::time_point t_last;
+    double  ms_outside = 0;
+    int64_t n_eval     = 0;
+
+    static double ms(clock::time_point a, clock::time_point b) {
+        return std::chrono::duration<double, std::milli>(b - a).count();
+    }
+
+    void begin() {
+        if (!path) {
+            return;
+        }
+        if (FILE * f = fopen(path, "r")) {
+            fclose(f);
+            remove(path);
+            dump();
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const auto t = clock::now();
+        if (n_eval++ > 0) {
+            ms_outside += ms(t_last, t);
+        }
+        t_last = t;
+    }
+
+    void node(const ggml_tensor * first, const ggml_tensor * last) {
+        if (!path) {
+            return;
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        const auto t = clock::now();
+        std::string key = std::string(ggml_op_name(first->op)) + (first == last ? "" : std::string("..") + ggml_op_name(last->op)) + " " + last->name;
+        const size_t dash = key.find_last_of('-');
+        if (dash != std::string::npos && key.find_first_not_of("0123456789", dash + 1) == std::string::npos) {
+            key.resize(dash);
+        }
+        entry & e = entries[key];
+        e.ms += ms(t_last, t);
+        e.n++;
+        t_last = clock::now();
+    }
+
+    void dump() {
+        std::vector<std::pair<std::string, entry>> v(entries.begin(), entries.end());
+        std::sort(v.begin(), v.end(), [](const auto & a, const auto & b) { return a.second.ms > b.second.ms; });
+        double sum = 0;
+        int64_t n = 0;
+        for (const auto & [k, e] : v) {
+            sum += e.ms;
+            n   += e.n;
+        }
+        fprintf(stderr, "op profile: %.1f ms in %lld launches, %lld graphs, %.1f ms outside\n", sum, (long long) n, (long long) n_eval, ms_outside);
+        for (size_t i = 0; i < v.size() && i < 60; ++i) {
+            fprintf(stderr, "op profile: %9.1f ms %7lld x %8.1f us  %s\n", v[i].second.ms, (long long) v[i].second.n, 1000*v[i].second.ms/v[i].second.n, v[i].first.c_str());
+        }
+        entries.clear();
+        ms_outside = 0;
+        n_eval     = 0;
+    }
+};
+
+static ggml_cuda_op_profile & ggml_cuda_op_profile_get() {
+    static ggml_cuda_op_profile profile;
+    return profile;
+}
+
 static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cuda_ctx, ggml_cgraph * cgraph, const bool use_cuda_graph, const bool cuda_graph_update_required, const void * graph_key) {
     bool graph_evaluated_or_captured = false;
 
@@ -2764,6 +2840,9 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                 stream_ctx.concurrent_events.clear();
             }
 
+            ggml_cuda_op_profile & profile = ggml_cuda_op_profile_get();
+            profile.begin();
+
             for (int i = 0; i < cgraph->n_nodes; i++) {
                 ggml_tensor * node = cgraph->nodes[i];
 #ifdef USE_CUDA_GRAPH
@@ -2831,6 +2910,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                             nodes_to_skip + 1, ggml_op_name(node->op), node->name,
                             ggml_op_name(cgraph->nodes[last_fused]->op), cgraph->nodes[last_fused]->name);
 #endif
+                    profile.node(node, cgraph->nodes[i + nodes_to_skip]);
                     i += nodes_to_skip;
                     continue;
                 }
@@ -2856,6 +2936,7 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
                     GGML_LOG_ERROR("%s: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
                 }
                 GGML_ASSERT(ok);
+                profile.node(node, node);
 
                 if (!is_concurrent_event_active) {
                     try_launch_concurrent_event(node);
@@ -2898,6 +2979,32 @@ static void ggml_cuda_graph_evaluate_and_capture(ggml_backend_cuda_context * cud
 }
 
 #ifdef USE_CUDA_GRAPH
+#ifdef GGML_USE_HIP
+// the HIP runtime keeps some device memory for every graph that it instantiates, also after the graph is destroyed (about 0.7 MiB per request with ROCm 7)
+// a card that is nearly full moves memory to the host and slows down a lot, so no new graphs are made once less than GGML_CUDA_GRAPH_MIN_FREE_MIB is free
+static bool ggml_cuda_graph_has_room(int device) {
+    static const int64_t min_free_mib = [] {
+        const char * env = getenv("GGML_CUDA_GRAPH_MIN_FREE_MIB");
+        return env != nullptr ? (int64_t) atoll(env) : (int64_t) 1024;
+    }();
+    static std::array<std::atomic<bool>, GGML_CUDA_MAX_DEVICES>     full = {};
+    static std::array<std::atomic<uint32_t>, GGML_CUDA_MAX_DEVICES> n    = {};
+
+    if (full[device].load(std::memory_order_relaxed)) {
+        return false;
+    }
+    if (n[device].fetch_add(1, std::memory_order_relaxed) % 32 == 0) {
+        size_t free  = 0;
+        size_t total = 0;
+        if (cudaMemGetInfo(&free, &total) == cudaSuccess && (int64_t) (free/1024/1024) < min_free_mib && !full[device].exchange(true)) {
+            GGML_LOG_WARN("%s: %zu MiB of device memory left, HIP graphs are off from now on (generation is a little slower)\n", __func__, free/1024/1024);
+            return false;
+        }
+    }
+    return true;
+}
+#endif // GGML_USE_HIP
+
 static bool ggml_cuda_graph_set_enabled(ggml_backend_cuda_context * cuda_ctx, const void * graph_key) {
     ggml_cuda_graph * graph = cuda_ctx->cuda_graph(graph_key);
 
@@ -2938,7 +3045,11 @@ static enum ggml_status ggml_backend_cuda_graph_compute(ggml_backend_t backend, 
 
             if (!graph->warmup_complete) {
                 // Warmup: need at least 2 calls with no property change on the 2nd call
+#ifdef GGML_USE_HIP
+                if (!properties_changed && ggml_cuda_graph_has_room(cuda_ctx->device)) {
+#else
                 if (!properties_changed) {
+#endif // GGML_USE_HIP
                     graph->warmup_complete = true;
                     if (ggml_cuda_graph_debug_enabled()) {
                         GGML_LOG_DEBUG("%s: CUDA graph warmup complete\n", __func__);

@@ -3137,7 +3137,10 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
         // two passes: the cached experts are computed while the missing ones are copied, then the copied ones
         // the rows of the experts that a pass skips must be zero: a bias would make them count for the input scale of the down projection,
         // and a LoRA adds its delta for all the selected experts
-        const bool two_pass = !layer.biases && g.loras->empty();
+        // with HIP the copies do not run next to the matmuls (see ggml-cuda/internal-ops.cu), two passes would only be more kernels
+        static const char * env_two_pass = getenv("LLAMA_MOE_CACHE_TWO_PASS");
+        const bool is_hip   = strcmp(ggml_backend_reg_name(ggml_backend_dev_backend_reg(ggml_backend_get_device(pimpl->backend(il)))), "ROCm") == 0;
+        const bool two_pass = !layer.biases && g.loras->empty() && (env_two_pass != nullptr ? atoi(env_two_pass) != 0 : !is_hip);
 
         llama_moe_cache_lookup res;
         res.il    = il;

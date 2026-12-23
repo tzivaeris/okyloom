@@ -8,13 +8,15 @@ import ctypes, glob, os, re, shlex, signal, socket, struct, subprocess, sys, thr
 HERE = os.path.dirname(os.path.realpath(__file__))
 STALL_S = float(os.environ.get("OKYLOOM_STALL_S", 60))  # a start with no sign of progress for this long is stuck
 TRIES = 3
+NGRAM = ["--spec-type", "ngram-mod", "--spec-ngram-mod-n-match", "16", "--spec-ngram-mod-n-min", "8", "--spec-ngram-mod-n-start", "8"]
+RAM_LEFT = 16 << 30  # locked RAM must leave this much for everything else, or the machine can run out of memory
 
 
 def say(text): print(f"okyloom: {text}", file=sys.stderr, flush=True)
 
 
-def gguf_info(path):
-    """The model's scalar metadata, without its tensors or its token lists."""
+def gguf_info(path, tensors=None):
+    """The model's scalar metadata, without its token lists. A given dict gets the bytes of each tensor."""
     size = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
     form = {0: "B", 1: "b", 2: "H", 3: "h", 4: "I", 5: "i", 6: "f", 7: "?", 10: "Q", 11: "q", 12: "d"}
     with open(path, "rb") as f:
@@ -31,18 +33,32 @@ def gguf_info(path):
             return take(form[kind])
         if f.read(4) != b"GGUF": raise ValueError("not a GGUF file")
         if take("I") < 2: raise ValueError("this GGUF version is too old")
-        take("Q"); count = take("Q"); info = {}
+        n_tensors, count, info = take("Q"), take("Q"), {}
         for _ in range(count):
             key = text(); v = value(take("I"))
             if v is not None: info[key] = v
+        if tensors is not None:
+            starts = []
+            for _ in range(n_tensors):
+                name = text(); f.seek(8 * take("I") + 4, 1); starts.append((take("Q"), name))
+            align = info.get("general.alignment", 32); data = (f.tell() + align - 1) // align * align
+            starts.sort(); ends = [o for o, _ in starts[1:]] + [os.fstat(f.fileno()).st_size - data]
+            for (o, name), e in zip(starts, ends): tensors[name] = e - o
     return info
 
 
 def model_size(path):
-    """Bytes of the model, all parts of a split file included."""
+    """(bytes of the experts, bytes of the rest that the card must hold), all parts of a split file included.
+    The per-layer embedding tables are read from the file when they are needed and do not count."""
     m = re.fullmatch(r"(.*)-\d{5}-of-(\d{5})\.gguf", path)
     parts = glob.glob(glob.escape(m[1]) + f"-*-of-{m[2]}.gguf") if m else [path]
-    return sum(os.path.getsize(p) for p in parts)
+    experts = rest = 0
+    for p in parts:
+        sizes = {}; gguf_info(p, sizes)
+        for name, n in sizes.items():
+            if "_exps" in name: experts += n
+            elif not re.search(r"ple|per_layer_token_embd|ngram_embd", name): rest += n
+    return experts, rest
 
 
 def card():
@@ -54,6 +70,11 @@ def card():
                 best = max(best, (d, int(open(d + "/mem_info_vram_total").read())), key=lambda x: x[1])
         except (OSError, ValueError): pass
     return best
+
+
+def ram_free():
+    try: return int(re.search(r"MemAvailable:\s*(\d+)", open(os.environ.get("OKYLOOM_MEMINFO", "/proc/meminfo")).read())[1]) << 10
+    except (OSError, TypeError): return 0
 
 
 def has(args, *names): return any(a == n or a.startswith(n + "=") for a in args for n in names)
@@ -83,15 +104,21 @@ def choose(path, given, vram):
     if experts:
         if not has(given, "--moe-cache-mib"):
             add("base", ["--moe-cache-fit"], "the busiest experts stay on the card", "--moe-cache-fit")
-        if vram and model_size(path) > vram:
-            add("base", ["-lm", "mmap"], "larger than the card: no RAM is locked for the rest", "-lm", "--load-mode", "--no-mmap", "--mlock")
+        in_experts, in_rest = model_size(path)
+        if vram and in_experts + in_rest + (margin << 20) > vram:
+            if ram_free() - in_experts >= RAM_LEFT:
+                add("base", ["-lm", "none"], "larger than the card: the rest in locked RAM, the faster way", "-lm", "--load-mode", "--no-mmap", "--mlock")
+            else:
+                add("base", ["-lm", "mmap"], "larger than the card: no RAM is locked for the rest", "-lm", "--load-mode", "--no-mmap", "--mlock")
     if not has(given, "--spec-type", "--spec-default", "-md", "--spec-draft-model", "--model-draft", "-hfd", "--spec-draft-hf"):
         if heads:
             out.append((["--spec-type", "draft-mtp,ngram-mod"], "drafts with the model's own head, and from text already seen", "mtp"))
             if not has(given, "--spec-draft-n-max"):
                 out.append((["--spec-draft-n-max", "2" if experts else "4"], "tokens drafted at a time", "mtp"))
         else:
-            out.append((["--spec-type", "ngram-mod"], "drafts from text already seen, for edits of a file", "ngram"))
+            out.append((NGRAM, "drafts from text already seen, short at first, for edits of a file", "ngram"))
+    elif has(given, "-md", "--spec-draft-model", "--model-draft", "-hfd", "--spec-draft-hf"):
+        add("base", ["--spec-draft-n-ubatch", "512"], "the drafter reads long prompts in small parts: large ones filled the card", "--spec-draft-n-ubatch")
     return out
 
 
@@ -102,7 +129,6 @@ def server_env(server):
     except OSError: pass
     if rocm: libs += [rocm + "/_rocm_sdk_core/lib"] + sorted(glob.glob(rocm + "/_rocm_sdk_libraries_*/lib"))
     env["LD_LIBRARY_PATH"] = ":".join(libs + [x for x in [env.get("LD_LIBRARY_PATH")] if x])
-    env.setdefault("GGML_CUDA_DISABLE_GRAPHS", "1")  # ROCm 7's graphs leak card memory
     return env
 
 
@@ -193,7 +219,7 @@ def main(argv):
             say(f"the start has not moved for {STALL_S:.0f} s, trying again ({tries + 1} of {TRIES})"); continue
         if any(k == "mtp" for _, _, k in chosen):
             say("the server ended while starting, trying without the model's own drafting head")
-            chosen = [c for c in chosen if c[2] != "mtp"] + [(["--spec-type", "ngram-mod"], "", "ngram")]; continue
+            chosen = [c for c in chosen if c[2] != "mtp"] + [(NGRAM, "", "ngram")]; continue
         say(f"the server ended while starting (exit code {code})"); return code if code and code > 0 else 1
     if now[0]: now[0].stop()
     return 0
