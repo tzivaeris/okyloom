@@ -102,6 +102,11 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
 
   For RDNA4 use the `gfx120X-all` index, for RDNA2 `gfx103X-all`, for RDNA3.5 `gfx1151` (or `gfx1150`), and pass the
   card's target to `build.sh` (these builds are not yet tried).
+- A ready archive (`gfx1100/pack.sh`, 144 MB, 0.9 GB unpacked): the server, the launcher and the ROCm 7 libraries they need, for gfx1100,
+  gfx1101 and gfx1102 (only gfx1100 has been tried). It starts on Debian 12 and 13 and Ubuntu 24.04 with no ROCm installed, as fast
+  as a build on the machine itself.
+- `okyloom check` looks at the card, the driver, the account's rights and the system, and says what is missing. A processor's integrated
+  graphics beside the card are left out by themselves.
 - Checked before each release (`bench/smoke.py`): every model answers four questions with known answers when started by
   `okyloom serve`. Passing now: Mistral 5 Nano, Qwen4 35B-A3B, Qwen3.6 35B-A3B, Qwen3.8 27B, Muse Glimmer 28B, Inkling 2
   Mini, Qwen3.8-Flash-Next and Gemma 4 31B (text only, also from Ollama's file).
@@ -113,7 +118,7 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
 ## Next
 
 RAM as a level between the SSD and the card for models larger than RAM, prefetch of the experts likely next, kernels
-tuned per family, and ready archives for each one. See [gfx1100/PLAN.md](gfx1100/PLAN.md).
+tuned per family, and ready archives for the other families. See [gfx1100/PLAN.md](gfx1100/PLAN.md).
 
 ---
 

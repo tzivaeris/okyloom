@@ -7,7 +7,7 @@ import full, speed
 M = {m["name"]: m for m in json.load(open(sys.argv[1])) if "okyloom" in m["engines"]}
 for item in sys.argv[2:] or list(M):
     name, _, extra = item.partition("="); m = M[name]; t0 = time.time(); log = open("/tmp/okyloom-launcher.log", "w")
-    p = subprocess.Popen([os.path.join(speed.OKY, "..", "..", "okyloom"), "serve", m["gguf"], "--port", str(speed.PORT), "-c", "40960", "--jinja", "--no-webui"]
+    p = subprocess.Popen([os.environ.get("OKYLOOM") or os.path.join(speed.OKY, "..", "..", "okyloom"), "serve", m["gguf"], "--port", str(speed.PORT), "-c", "40960", "--jinja", "--no-webui"]
                          + m.get("no_think", []) + shlex.split(extra), stdout=log, stderr=log)
     row = dict(model=name, extra=extra)
     try:

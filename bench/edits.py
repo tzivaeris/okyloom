@@ -33,7 +33,7 @@ def judge(kind, text):
 
 def okyloom(m, extra):
     log = open(m["log"].replace(".log", "-edits.log"), "a"); t0 = time.time()
-    p = subprocess.Popen([os.path.join(speed.OKY, "..", "..", "okyloom"), "serve", m["gguf"], "--port", str(speed.PORT), "-c", "40960", "--jinja", "--no-webui"]
+    p = subprocess.Popen([os.environ.get("OKYLOOM") or os.path.join(speed.OKY, "..", "..", "okyloom"), "serve", m["gguf"], "--port", str(speed.PORT), "-c", "40960", "--jinja", "--no-webui"]
                          + m.get("no_think", []) + extra, stdout=log, stderr=log)
     def end(): p.send_signal(signal.SIGTERM); p.wait(60); time.sleep(3)
     def ask(text, n):

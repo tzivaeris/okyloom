@@ -80,6 +80,29 @@ class Okyloom(unittest.TestCase):
     def test_room_is_really_taken(self):
         mod = {"__name__": "okyloom", "__file__": ROOT + "/okyloom"}; exec(compile(open(ROOT + "/okyloom").read(), "okyloom", "exec"), mod)
         self.assertEqual(subprocess.run([sys.executable, "-c", mod["ROOM"], str(64 << 20)]).returncode, 0)
+    def machine(self, *cards):
+        """A machine whose driver offers these cards (target version, id, GB), in this order after the processor."""
+        for i, (v, uid, gb) in enumerate([(0, 0, 0), *cards]):
+            os.makedirs(f"{self.d}/kfd/{i}"); open(f"{self.d}/kfd/{i}/properties", "w").write(f"gfx_target_version {v}\nunique_id {uid}\ndrm_render_minor {127 + i}\n")
+            if v: os.makedirs(f"{self.d}/drm/renderD{127 + i}/device"); open(f"{self.d}/drm/renderD{127 + i}/device/mem_info_vram_total", "w").write(str(gb << 30))
+        os.makedirs(self.d + "/b/bin"); os.rename(self.d + "/server", self.d + "/b/bin/server"); open(self.d + "/b/targets", "w").write("gfx1100 gfx1101 gfx1102\n")
+        self.env.update(OKYLOOM_KFD=self.d + "/kfd", OKYLOOM_SERVER=self.d + "/b/bin/server")
+        for k in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL"): self.env.pop(k, None)
+    def module(self):
+        mod = {"__name__": "okyloom", "__file__": ROOT + "/okyloom"}; exec(compile(open(ROOT + "/okyloom").read(), "okyloom", "exec"), mod); return mod
+    def test_integrated_graphics_are_left_out(self):
+        self.machine((100306, 0, 1), (110000, 0xabc, 16)); mod = self.module(); old = dict(os.environ); os.environ.clear(); os.environ.update(self.env)
+        try:
+            self.assertEqual([g["target"] for g in mod["gpus"]()], ["gfx1036", "gfx1100"])
+            self.assertEqual(mod["server_env"](self.env["OKYLOOM_SERVER"])["ROCR_VISIBLE_DEVICES"], "GPU-0000000000000abc")
+            os.environ["HIP_VISIBLE_DEVICES"] = "1"; self.assertNotIn("ROCR_VISIBLE_DEVICES", mod["server_env"](self.env["OKYLOOM_SERVER"]))
+        finally: os.environ.clear(); os.environ.update(old)
+        self.assertIn("card: 16 GB", self.plan("dense").stderr)
+    def test_card_of_another_family(self):
+        self.machine((120001, 7, 16)); self.serve("dense"); said = self.p.communicate(timeout=20)[1]
+        self.assertEqual(self.p.returncode, 1); self.assertIn("problem:", said); self.assertEqual(self.starts(), [])
+        c = subprocess.run([ROOT + "/okyloom", "check"], env=self.env, capture_output=True, text=True, timeout=20); self.assertEqual(c.returncode, 1); self.assertIn("gfx1201, 16 GB, not used", c.stderr)
+        self.env["OKYLOOM_ANYWAY"] = "1"; self.p.stderr.close(); self.serve("dense"); self.assertTrue(self.up()); self.end()
     def test_gemma_from_ollama(self):
         s = lambda t: struct.pack("<Q", len(t)) + t.encode(); kv = lambda k, v: s(k) + struct.pack("<I", 8) + s(v)
         def write(name, *items): open(f"{self.d}/{name}.gguf", "wb").write(b"GGUF" + struct.pack("<IQQ", 3, 0, len(items)) + b"".join(items))

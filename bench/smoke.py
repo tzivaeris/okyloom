@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Does every model answer when started by the okyloom command with nothing set by hand? Run before any measurement and any release. For each GGUF: start, a sum and a fact with a known
 answer, a code request, a 3K-token prompt with a word to find; no kernel error in the log, and no request over 60 s.
-usage: smoke.py MODELS.json [names...]   exit code 1 when a model fails"""
+usage: smoke.py MODELS.json [names...]   exit code 1 when a model fails; OKYLOOM: another okyloom command to check, such as one from a ready archive"""
 import json, os, sys, time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import edits, speed

@@ -26,7 +26,7 @@ so a newer llama.cpp can be taken in by rebasing them.
    -lm mmap, direct I/O on and off.
 4. RAM level and prefetch in src/llama-moe-cache.cpp, only if 2 and 3 show a gap; measured against 3.
 5. Kernel profile on the 7900 XTX (rocprofv3): where decode and prefill spend their time; our kernels where it pays.
-6. Packaging: an archive with the ROCm libraries, an installer, the Eidoloom item.
+6. Packaging: an archive with the ROCm libraries (done: `gfx1100/pack.sh`), the Eidoloom item.
 
 ## How each change is judged
 Writing and reading tok/s on Mistral 5 Nano and Qwen4 against the step before, 3 runs each, nothing else on the card;
@@ -65,3 +65,13 @@ llama.cpp is MIT; its LICENSE stays. Our changes are MIT too.
   Direct loading and an emptied file cache: no swapping in 5 starts out of 5. Another program that fills the RAM later can still cause it.
 - The scratch pool was not part of the plan and kept its old buffers: the card reached 24.3 of 24.5 GB on the first long prompt. The pool now frees
   what a larger buffer replaces when less than 1 GB would be left (`GGML_CUDA_POOL_MIN_FREE_MIB`), and a drafter gets 1 GB more margin.
+
+## The ready archive (2026-12-23)
+
+- `gfx1100/pack.sh` builds in `build-pack` (`PORTABLE=1`: AVX2 instead of this processor, no OpenMP, no paths of the machine inside) and
+  collects the libraries by following what each one asks for. HIP opens `libamd_comgr.so.3` by itself, and that one asks for `libLLVM`.
+- `gfx1100/compat.cpp` answers the few newer glibc and libstdc++ names, so it asks for glibc 2.34 and GCC 12's libstdc++. Started on
+  Debian 12 (glibc 2.36), Debian 13 and Ubuntu 24.04; Ubuntu 22.04 follows from the versions asked for and has not been tried.
+- 8 of 8 models pass `bench/smoke.py` from the archive (`OKYLOOM=.../okyloom`). Reading 26K tokens, archive against the build here:
+  Qwen3.6 3180 and 3200 tok/s, Flash-Next 1640 and 1550 to 1635, with the same text.
+- Not tried: a card other than the RX 7900 XTX, and a real machine with integrated graphics beside the card.

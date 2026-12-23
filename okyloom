@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 """okyloom serve MODEL.gguf [llama-server options]   start the server with settings that suit the model and the card
 okyloom plan  MODEL.gguf [llama-server options]   print the command and why, start nothing
+okyloom check                                      look at the card, the driver and the system, and say what is missing
+okyloom version
 
 Any llama-server option you give wins over the one chosen here. Python's standard library only."""
 import ctypes, glob, os, re, shlex, signal, socket, struct, subprocess, sys, threading, time, urllib.request
 
 HERE = os.path.dirname(os.path.realpath(__file__))
+PACKED = os.path.isfile(os.path.join(HERE, "bin", "llama-server"))  # unpacked from a ready archive, not a build of the source
 STALL_S = float(os.environ.get("OKYLOOM_STALL_S", 60))  # a start with no sign of progress for this long is stuck
 TRIES = 3
 NGRAM = ["--spec-type", "ngram-mod", "--spec-ngram-mod-n-match", "16", "--spec-ngram-mod-n-min", "8", "--spec-ngram-mod-n-start", "8"]
@@ -61,8 +64,79 @@ def model_size(path):
     return experts, rest
 
 
-def card():
-    """(folder in /sys, bytes of memory) of the largest AMD card, or (None, 0)."""
+def gpus():
+    """[{target, id, folder, node, vram}] of what the driver offers for compute, in its own order. Integrated graphics are listed too."""
+    def props(path):
+        try: return {k: int(v) for k, v in (x.split() for x in open(path) if len(x.split()) == 2)}
+        except (OSError, ValueError): return {}
+    out, base = [], os.environ.get("OKYLOOM_KFD", "/sys/class/kfd/kfd/topology/nodes")
+    for p in sorted(glob.glob(base + "/[0-9]*/properties"), key=lambda x: int(x.split("/")[-2])):
+        d = props(p); v = d.get("gfx_target_version", 0)
+        if not v: continue
+        node = f"renderD{d.get('drm_render_minor', 0)}"
+        folder = os.path.join(os.environ.get("OKYLOOM_DRM", "/sys/class/drm"), node, "device")
+        try: vram = int(open(folder + "/mem_info_vram_total").read())
+        except (OSError, ValueError): vram = 0
+        out.append(dict(target=f"gfx{v // 10000}{v // 100 % 100:x}{v % 100:x}", id=d.get("unique_id", 0), folder=folder, node=node, vram=vram))
+    return out
+
+
+def targets(server):
+    """The card families the server was built for, or [] when that is not known."""
+    try: return open(os.path.join(os.path.dirname(server), "..", "targets")).read().split()
+    except OSError: return []
+
+
+def problems(server):
+    """[what is wrong and what to do about it] for the things without which the server would not start on the card."""
+    built, out = targets(server), []
+    if not built: return out
+    try: flags = set(re.search(r"^flags\s*:(.*)$", open("/proc/cpuinfo").read(), re.M)[1].split())
+    except (OSError, TypeError): flags = None
+    if PACKED and flags is not None and not {"avx2", "fma", "f16c", "bmi2"} <= flags: out.append("this processor is too old for the ready archive (it needs AVX2): build Okyloom from its source")
+    kfd, found = "/dev/kfd", gpus()
+    if not os.path.exists(kfd):
+        out.append("the driver offers no compute (/dev/kfd is missing): this needs an AMD card and the amdgpu driver of Linux itself; in a container, pass --device /dev/kfd --device /dev/dri")
+    elif not any(g["target"] in built for g in found):
+        out.append(f"no card this copy was built for ({', '.join(built)})" + (f"; found {', '.join(g['target'] for g in found)}" if found else ""))
+    else:
+        nodes = [kfd] + ["/dev/dri/" + g["node"] for g in found if g["target"] in built]
+        if not all(os.access(n, os.R_OK | os.W_OK) for n in nodes if os.path.exists(n)):
+            out.append("this account may not use the card: run  sudo usermod -aG render,video $USER  and sign in again")
+    try: said = subprocess.run(["ldd", server], env=server_env(server), capture_output=True, text=True, timeout=20)
+    except (OSError, subprocess.SubprocessError): return out
+    text = said.stdout + said.stderr
+    old, missing = re.search(r"version `((?:GLIBC|GLIBCXX)_[\d.]+)' not found", text), sorted(set(re.findall(r"(\S+) => not found", text)))
+    if old: out.append(f"this system is too old for this copy (it lacks {old[1]}): it needs Ubuntu 22.04, Debian 12, Fedora 37 or newer")
+    if missing: out.append(f"missing libraries: {', '.join(missing)}" + (" (install OpenSSL 3)" if any("libssl" in m or "libcrypto" in m for m in missing) else ""))
+    return out
+
+
+def check(server):
+    built, wrong = targets(server), problems(server)
+    say(f"version {version()}, built for {', '.join(built) or 'an unknown card'}")
+    for g in gpus(): say(f"card: {g['target']}, {g['vram'] / 2**30:.0f} GB" + ("" if not built or g["target"] in built else ", not used by this copy"))
+    say(f"RAM: {ram_free('MemTotal') / 2**30:.0f} GB, {ram_free() / 2**30:.0f} GB of it free")
+    for w in wrong: say("problem: " + w)
+    if wrong: return 1
+    if not os.path.isfile(server): say(f"{server} is missing"); return 1
+    try: said = subprocess.run([server, "--list-devices"], env=server_env(server), capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.SubprocessError) as x: say(f"problem: the server does not run: {x}"); return 1
+    devices = re.findall(r"^\s+(ROCm\d+: .*)$", said.stdout + said.stderr, re.M)
+    for d in devices: say("the server sees " + d)
+    if said.returncode or not devices: say("problem: the server does not see the card\n" + (said.stdout + said.stderr)[-1500:]); return 1
+    say("everything is ready"); return 0
+
+
+def version():
+    try: return open(os.path.join(HERE, "VERSION")).read().strip()
+    except OSError: return "unknown"
+
+
+def card(built=()):
+    """(folder in /sys, bytes of memory) of the largest AMD card the server can use, or (None, 0)."""
+    usable = [(g["folder"], g["vram"]) for g in gpus() if g["target"] in built and g["vram"]]
+    if usable: return max(usable, key=lambda x: x[1])
     best = (None, 0)
     for d in glob.glob(os.environ.get("OKYLOOM_DRM", "/sys/class/drm") + "/card[0-9]*/device"):
         try:
@@ -157,7 +231,13 @@ def server_env(server):
     try: rocm = rocm or open(os.path.join(HERE, "build", "rocm-wheels")).read().strip()
     except OSError: pass
     if rocm: libs += [rocm + "/_rocm_sdk_core/lib"] + sorted(glob.glob(rocm + "/_rocm_sdk_libraries_*/lib"))
+    if PACKED: libs = [os.path.join(HERE, "lib")]
     env["LD_LIBRARY_PATH"] = ":".join(libs + [x for x in [env.get("LD_LIBRARY_PATH")] if x])
+    # A processor's integrated graphics beside the card would be offered to the server too, and it holds no code for them
+    built, found = targets(server), gpus()
+    mine = [(i, g) for i, g in enumerate(found) if g["target"] in built]
+    if mine and len(mine) < len(found) and not any(env.get(k) for k in ("ROCR_VISIBLE_DEVICES", "HIP_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES", "GPU_DEVICE_ORDINAL")):
+        env["ROCR_VISIBLE_DEVICES"] = ",".join(f"GPU-{g['id']:016x}" if g["id"] else str(i) for i, g in mine)
     return env
 
 
@@ -207,13 +287,15 @@ class Start:
 
 
 def main(argv):
+    server = os.environ.get("OKYLOOM_SERVER") or os.path.join(HERE, *(("bin",) if PACKED else ("build", "bin")), "llama-server")
+    if argv[:1] == ["check"]: return check(server)
+    if argv[:1] in (["version"], ["--version"]): print("okyloom " + version()); return 0
     if len(argv) < 2 or argv[0] not in ("serve", "plan"): print(__doc__); return 0 if argv[:1] in ([], ["-h"], ["--help"]) else 2
     path, given = os.path.expanduser(argv[1]), argv[2:]
     if not os.path.isfile(path): say(f"no such model file: {path}"); return 2
-    folder, vram = card()
+    folder, vram = card(targets(server))
     try: chosen = choose(path, given, vram)
     except (ValueError, KeyError, struct.error, MemoryError, OverflowError) as x: say(f"cannot read {path}: {x}"); return 2
-    server = os.environ.get("OKYLOOM_SERVER") or os.path.join(HERE, "build", "bin", "llama-server")
     host, port = option(given, os.environ.get("LLAMA_ARG_HOST", "127.0.0.1"), "--host"), int(option(given, os.environ.get("LLAMA_ARG_PORT", "9931"), "--port"))
     address = ([] if has(given, "--host") else ["--host", host]) + ([] if has(given, "--port") else ["--port", str(port)])
     def command(picks): return [server, "-m", path] + [w for options, _, _ in picks for w in options] + address + given
@@ -221,6 +303,10 @@ def main(argv):
     for options, why, _ in chosen: say(f"  {' '.join(options):36} {why}")
     if argv[0] == "plan": print(shlex.join(command(chosen))); return 0
     if not os.path.isfile(server): say(f"{server} is missing: build it with gfx1100/build.sh"); return 2
+    wrong = [] if os.environ.get("OKYLOOM_ANYWAY") else problems(server)
+    if wrong:
+        for w in wrong: say("problem: " + w)
+        say("not started; OKYLOOM_ANYWAY=1 starts it all the same"); return 1
     near = "127.0.0.1" if host in ("0.0.0.0", "localhost") else "[::1]" if host == "::" else host
     with socket.socket(socket.AF_INET6 if ":" in near else socket.AF_INET) as s:
         s.settimeout(2)

@@ -2,6 +2,7 @@
 """Reading speed of one model through the okyloom command, with a fresh prompt every time.
 usage: reading.py GGUF TOKENS[,TOKENS...] ROUNDS [okyloom options...]   (environment variables are passed on to the server)
 Prints one JSON line per prompt: tokens read, tok/s, and the text written at temperature 0 (to compare builds).
+OKYLOOM: another okyloom command to measure, for example one from a ready archive.
 READING_FIXED=1 uses the same prompt in every run, so two builds can be compared by their text."""
 import json, os, signal, subprocess, sys, time, urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -12,7 +13,7 @@ gguf, sizes, rounds, extra = sys.argv[1], [int(x) for x in sys.argv[2].split(","
 log = open(os.environ.get("READING_LOG", os.path.join(here, "results", "logs", "reading.log")), "w")
 import socket
 if socket.socket().connect_ex(("127.0.0.1", PORT)) == 0: sys.exit(f"port {PORT} is taken: another server would be measured")
-p = subprocess.Popen([os.path.join(here, "..", "okyloom"), "serve", gguf, "--port", str(PORT), "-c", "40960"] + extra, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+p = subprocess.Popen([os.environ.get("OKYLOOM") or os.path.join(here, "..", "okyloom"), "serve", gguf, "--port", str(PORT), "-c", "40960"] + extra, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
 def ask(text, n):
     return speed.post(f"http://127.0.0.1:{PORT}/completion", dict(prompt=text, n_predict=n, temperature=0, cache_prompt=False))
 signal.signal(signal.SIGTERM, lambda *_: sys.exit("stopped"))  # so the server ends too
