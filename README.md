@@ -84,11 +84,12 @@ Larger than the card, with 64 GB of RAM, in tokens a second:
 | Model | Writing a new program | Editing a file | Reading a 32K prompt |
 |---|---|---|---|
 | Mistral 5 Nano 95B-A7B Q4 (53 GB) | 46 | 51 to 79 | 1960 |
-| Qwen3.8-Flash-Next 125B IQ3_XXS (76 GB), alone | 43 | 41 to 82 | 1680 |
-| the same with its MTP drafter (`-md`, `--spec-draft-n-max 5 --spec-draft-p-min 0.5`) | 71 | 78 to 85 | 1710 |
+| Qwen3.8-Flash-Next 125B IQ3_XXS (76 GB), alone | 52 | 41 to 82 | 1680 |
+| the same with its MTP drafter (`-md`, `--spec-draft-n-max 5 --spec-draft-p-min 0.5`) | 83 | 87 to 104 | 1670 |
 
 Reading a model larger than the card gained 23 to 30% on 2026-12-23: the experts of the next step are uploaded while the card computes
-the current one. It applies to prompts of about 1,400 tokens and more. The edits in this table were measured before that change.
+the current one. It applies to prompts of about 1,400 tokens and more. The edits of Mistral and of
+Qwen3.8-Flash-Next alone were measured before that change.
 
 ## What works today
 

@@ -75,3 +75,18 @@ llama.cpp is MIT; its LICENSE stays. Our changes are MIT too.
 - 8 of 8 models pass `bench/smoke.py` from the archive (`OKYLOOM=.../okyloom`). Reading 26K tokens, archive against the build here:
   Qwen3.6 3180 and 3200 tok/s, Flash-Next 1640 and 1550 to 1635, with the same text.
 - Not tried: a card other than the RX 7900 XTX, and a real machine with integrated graphics beside the card.
+
+## Writing Qwen3.8-Flash-Next (2026-12-23)
+
+- A small launch costs about 2.5 us inside a HIP graph (2,200 empty kernels more made a token 5.6 ms longer). Fused so far: the
+  hyper-connection mix (6 to 2), the gated shared expert (4 to 1), the copies of an expert's three tensors (3 to 1).
+- A kernel that waits for each load is bound by the latency of the memory: the first version of the mix took 141 us, with all loads of a
+  step issued before the first use 44 us.
+- The bus is full: one kernel copies from RAM at 25 GB/s, more blocks, wider loads or other kinds of host memory change nothing. Only fewer
+  misses help. With a drafter they were a third of each step.
+- The cache in the compute buffer held 82% of the experts of 4 layers while the other 44 had 26% of theirs. Now layers move from every
+  group until the shares are about equal: the hit rate went from 84.0 to 88.6%, a step from 52 to 47 ms.
+- Not worth it: the copies on a side stream next to the cached experts (`GGML_CUDA_CACHE_SIDE_STREAMS=1`, `LLAMA_MOE_CACHE_TWO_PASS=1`), sampling
+  on the device (1%).
+- Next: gate and up of the shared expert have different types and are not fused, alpha and beta of the linear attention in one product,
+  a smaller margin with a drafter (1 GB gives 4%), experts of the next draft fetched while the drafter runs.
