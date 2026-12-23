@@ -881,6 +881,9 @@ void llama_context::sched_new(const sched_params & params) {
     sched.reset(sched_next);
 
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
+    if (const char * env = getenv("LLAMA_EXPERTS_AHEAD"); env == nullptr || atoi(env) != 0) {
+        ggml_backend_sched_set_ahead_callback(sched.get(), sched_upload_experts, this);
+    }
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
     if (parent != nullptr) {
@@ -3631,6 +3634,39 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         lctx->moe_cache->flush_uploads(backend);
     }
 
+    return true;
+}
+
+// all the experts of src, the long runs of the MoE cache from device memory
+bool llama_context::sched_upload_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
+    GGML_UNUSED(graph);
+    auto * lctx = static_cast<llama_context *>(user_data);
+    if (lctx->moe_cache && lctx->moe_cache->reads_files(src)) {
+        return false;
+    }
+
+    const int64_t n_expert    = src->ne[2];
+    const size_t  expert_size = src->nb[2];
+
+    // a cached run shorter than this is uploaded with its neighbours: thousands of small copies take longer than the bytes they spare
+    constexpr size_t min_run = 4ull*1024*1024;
+
+    int64_t next = 0; // first expert that is not copied yet
+    for (int64_t e = 0; e <= n_expert; ) {
+        const int64_t n = e < n_expert && lctx->moe_cache ? lctx->moe_cache->copy_experts(backend, src, dst, e, n_expert - 1, min_run) : 0;
+        if (n == 0 && e < n_expert) {
+            e++;
+            continue;
+        }
+        if (next < e) {
+            ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) src->data + next*expert_size, next*expert_size, (e - next)*expert_size);
+        }
+        if (e == n_expert) {
+            break;
+        }
+        e   += n;
+        next = e;
+    }
     return true;
 }
 

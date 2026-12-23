@@ -2402,8 +2402,9 @@ struct llama_moe_cache::impl {
         return b.scales[kind];
     }
 
-    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return d.backend == backend; });
+    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last, size_t min_size) {
+        // by device: the uploads ahead run on a second backend of it
+        const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == ggml_backend_get_device(backend); });
         if (it_dev == devices.end()) {
             return 0;
         }
@@ -2431,6 +2432,9 @@ struct llama_moe_cache::impl {
         int64_t n = 1;
         while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
             n++;
+        }
+        if (n*w->nb[2] < min_size) {
+            return 0;
         }
 
         ggml_tensor * bank = g.banks[b.ip];
@@ -3246,8 +3250,12 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
     return pimpl->copy(backend, src, dst, graph);
 }
 
-int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
-    return pimpl->copy_experts(backend, w, dst, e, last);
+int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last, size_t min_size) {
+    return pimpl->copy_experts(backend, w, dst, e, last, min_size);
+}
+
+bool llama_moe_cache::reads_files(const ggml_tensor * w) const {
+    return pimpl->reader && !pimpl->pins.has(w);
 }
 
 bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {

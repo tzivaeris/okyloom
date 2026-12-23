@@ -44,7 +44,9 @@ If you have one of the untested cards, a speed run and a short report in an issu
 
 - **Drafting, on by itself.** Text the model has already seen is drafted and only checked, which speeds up returning an
   edited file. A model with its own drafting head (Qwen3.6, Qwen3.8) uses that too.
-- **RAM.** The experts of a model larger than the card are locked in RAM only when 16 GB stay free for everything else.
+- **RAM.** The experts of a model larger than the card go to RAM that the card reads directly, only when 16 GB stay free for everything else.
+  They are loaded past the system's file cache, and a RAM full of cached files is emptied first (about 15 seconds). Otherwise Linux may swap
+  that RAM, and the driver stops the card each time: one start in three then took minutes instead of one.
 - **Room left on the card.** 2 GB on cards of 16 GB and more. With llama.cpp's 1 GB, Mistral 5 Nano filled a 24 GB card
   after a long prompt and fell from about 40 tok/s to 1 or less, in 3 of 3 runs (`bench/slowdown.py`).
 - **A start that gets stuck is tried again.** With no sign of progress for 60 seconds the server is stopped and started
@@ -76,12 +78,15 @@ Larger than the card, with 64 GB of RAM:
 
 | Model | New code | Edits | Reading 32K |
 |---|---|---|---|
-| Mistral 5 Nano 95B-A7B Q4 (53 GB) | 46 | 51 to 79 | 1580 |
-| Qwen3.8-Flash-Next 125B IQ3_XXS (76 GB), alone | 43 | 41 to 82 | 1350 |
-| the same with its MTP drafter (`-md`, `--spec-draft-n-max 5 --spec-draft-p-min 0.5`) | 74 | 78 to 85 | 1340 |
+| Mistral 5 Nano 95B-A7B Q4 (53 GB) | 46 | 51 to 79 | 1960 |
+| Qwen3.8-Flash-Next 125B IQ3_XXS (76 GB), alone | 43 | 41 to 82 | 1680 |
+| the same with its MTP drafter (`-md`, `--spec-draft-n-max 5 --spec-draft-p-min 0.5`) | 71 | 78 to 85 | 1710 |
 | the same on Strata, for comparison | **100** | **131 to 147** | **2830** |
 
 [Strata](https://github.com/Niko1221/Strata) is made for Qwen3.8-Flash-Next and is still clearly faster there.
+
+Reading a model larger than the card gained 23 to 30% on 2026-12-23: the experts of the next step are uploaded while the card computes
+the current one. It applies to prompts of about 1,400 tokens and more. The edits in this table were measured before that change.
 
 ## What works today
 

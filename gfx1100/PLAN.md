@@ -44,6 +44,24 @@ llama.cpp is MIT; its LICENSE stays. Our changes are MIT too.
   down, its gate, sigmoid, product, sum: 8 launches a layer) and the hyper-connection gates.
 - **With a drafter** the missing experts do matter: 4 to 6 tokens at a time ask for more of them, and the device copies them at about 15 GiB/s
   while the link does 20 to 26. Computing part of them on the CPU needs the host calls, which are still off for HIP.
-- **Reading** 16K tokens takes 13 s, of which 4 s wait for experts to be uploaded. Next: upload the experts of the next layer while this one
-  is computed, which needs a second buffer in the scheduler.
+- **Reading** 14K tokens took 10 s, of which 2.7 s waited for experts to be uploaded. Done: see below. What is left, by operation: the expert
+  products 2.4 s, flash attention 0.9 s, linear attention 0.6 s, the hyper-connections 0.6 s.
 - HIP graphs: find what ROCm keeps after a graph is destroyed, or update graphs in place.
+
+## Uploads while the card computes (2026-12-23)
+
+- The experts of the next split are uploaded on a second stream (`ggml_backend_sched_upload_ahead`), into two slots kept for the whole graph.
+  Flash-Next reads 32K tokens at 1680 instead of 1350 tok/s, Mistral 5 Nano at 1960 instead of 1600; the text at temperature 0 is the same.
+  `LLAMA_EXPERTS_AHEAD=0` turns it off. `GGML_SCHED_AHEAD_SPLITS=2` starts two splits early: no faster, and one more slot.
+- A whole tensor in one copy beats sparing the experts already on the card: those left 40,000 small copies a pass.
+- The slots take room from the cache: prompts under 1,400 tokens read 2 to 5% slower. Smaller slots (half a tensor at a time) may win that back.
+- Not done when the experts are read from the model file (`-lm mmap` with direct I/O).
+
+## Why the card stalled
+
+- `hipHostMalloc` memory is not pinned: it is shared memory registered with the driver (fmm.c, `HSA_USERPTR_FOR_PAGED_MEM`). When Linux swaps or
+  moves one page of it, the driver stops all queues until everything is mapped again (`svm_range_restore_work` in the kernel log).
+  Reproduced with 50 GB of cached files: one start in three swapped 32 GB, took 231 s instead of 78 and read at 36 tok/s.
+  Direct loading and an emptied file cache: no swapping in 5 starts out of 5. Another program that fills the RAM later can still cause it.
+- The scratch pool was not part of the plan and kept its old buffers: the card reached 24.3 of 24.5 GB on the first long prompt. The pool now frees
+  what a larger buffer replaces when less than 1 GB would be left (`GGML_CUDA_POOL_MIN_FREE_MIB`), and a drafter gets 1 GB more margin.
