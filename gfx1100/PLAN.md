@@ -116,4 +116,7 @@ text and its probabilities are the same to the last bit. `LLAMA_MOE_CACHE_AHEAD=
   by one. It now runs in the kernel that copies what is still missing, where the device waits for the bus anyway, with the bookkeeping of the cache.
 - One block must decide for all where an expert comes from: a copy may end while the kernel starts. Compare the copied bytes with the host's when this changes.
 - Not worth it: longer drafts (7 for 5), more copies at a time, copies that do not give way to the ones the layer waits for.
-- 58% of the misses can be caught with this estimate, 42% are: the rest comes too late.
+- The estimate learns from the experts that the next layer really took: a fifth fewer copies for the same catch, 1% faster.
+- 46% of the misses are there in time. The rest is not named or comes too late; asking two layers ahead does not help (simulated from recorded states).
+- Next: fewer kernels a layer (gate, up and GLU of the shared expert; logits, top-k and weights of the router; the sums at the end), about 1% for
+  every two. The output matrix of the drafter takes a third of its time: its first 96K rows cover code and English, but only a third of Greek.

@@ -769,6 +769,8 @@ static bool cache_is_fill(const ggml_tensor * node) {
 //   cache_take    in place of cache_fill: a missing expert comes from its staging slot, and over the bus if it is not there
 // cache_ask, cache_take of the layer before and its ggml_internal_cache_book are the blocks of one kernel, cache_step: what is left to copy over
 // the bus keeps the device waiting anyway.
+// The estimate learns: an expert that was taken and not named gets a little more the next time, one that was named and not taken a little
+// less. That spares a fifth of the copies nobody needs.
 // A wrong guess costs time on the bus, never a wrong result: the slots are filled with the experts that the lookup asks for.
 // The device and the host talk through a box in host memory, where each word has one side that writes it. The device reads one word per
 // expert there: a read takes long while the bus is busy. No side waits for the other without a time limit.
@@ -789,6 +791,8 @@ static bool cache_is_fill(const ggml_tensor * node) {
 #define CUDA_AHEAD_MAX_EMBD    4096
 #define CUDA_AHEAD_MAX_EXPERT  1024
 #define CUDA_AHEAD_NO_LAYER    0xffffu
+#define CUDA_AHEAD_MAX_LAYERS  256
+#define CUDA_AHEAD_LEARN       0.01f // of the distance from the mean to the largest logit
 #define CUDA_AHEAD_COPY_TICKS   (200*1000LL) // of the 100 MHz clock: the longest wait for a copy that has started
 #define CUDA_AHEAD_GRAPH_MS     250          // the longest time that the thread serves a graph
 
@@ -818,6 +822,10 @@ struct ahead_scratch {
     int32_t  from[CUDA_CACHE_BLOCK_SIZE]; // slot of each expert, -1: host memory
     uint32_t want[CUDA_CACHE_BLOCK_SIZE]; // state of the slot once the expert is there
     float    logits[CUDA_AHEAD_MAX_TOKENS*CUDA_AHEAD_MAX_EXPERT];
+    // the experts named for each token of an even and of an odd layer, one bit per token, and the number of tokens
+    uint32_t named[2][CUDA_AHEAD_MAX_EXPERT];
+    int32_t  n_named[2];
+    float    learned[CUDA_AHEAD_MAX_LAYERS][CUDA_AHEAD_MAX_EXPERT]; // added to the logits, in units of the distance from the mean to the largest one
 };
 
 static __device__ uint32_t ahead_load(const uint32_t * p) {
@@ -1034,10 +1042,14 @@ static __device__ __forceinline__ void cache_ask(const ahead_ask & ask, const in
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
 
     // the experts above the n_used largest logits of each token, to the width of a bin: the bins go from the mean to the largest logit
-    int best[n_cell]; // the bin of each expert of the thread, the smallest one of all tokens
+    int      best[n_cell]; // the bin of each expert of the thread, the smallest one of all tokens
+    float    more[n_cell];
+    uint32_t named[n_cell];
 #pragma unroll
     for (int k = 0; k < n_cell; ++k) {
-        best[k] = n_bin;
+        best[k]  = n_bin;
+        named[k] = 0;
+        more[k]  = tmp->learned[ask.layer][min(tid + k*CUDA_CACHE_BLOCK_SIZE, n_expert - 1)];
     }
     for (int t = 0; t < ask.n_tokens; ++t) {
         float own[n_cell];
@@ -1073,10 +1085,13 @@ static __device__ __forceinline__ void cache_ask(const ahead_ask & ask, const in
             top  = fmaxf(top, part[p][0]);
             sum += part[p][1];
         }
-        const float scale = n_bin/fmaxf(top - sum/n_expert, 1e-6f);
+        // what was learned may lift an expert above the largest logit
+        const float mean  = sum/n_expert;
+        const float scale = 1.0f/fmaxf(top - mean, 1e-6f);
+        constexpr float z_max = 1.25f;
 #pragma unroll
         for (int k = 0; k < n_cell; ++k) {
-            const float b = (top - own[k])*scale;
+            const float b = fmaxf(z_max - (own[k] - mean)*scale - more[k], 0.0f)*(n_bin/z_max);
             bin[k] = b < n_bin && tid + k*CUDA_CACHE_BLOCK_SIZE < n_expert ? (int) b : n_bin;
             if (bin[k] < n_bin) {
                 atomicAdd(&count[bin[k]], 1);
@@ -1093,12 +1108,16 @@ static __device__ __forceinline__ void cache_ask(const ahead_ask & ask, const in
         __syncthreads();
 #pragma unroll
         for (int k = 0; k < n_cell; ++k) {
-            best[k] = bin[k] <= limit ? min(best[k], bin[k]) : best[k];
+            best[k]   = bin[k] <= limit ? min(best[k], bin[k]) : best[k];
+            named[k] |= bin[k] <= limit ? 1u << t : 0u;
         }
         __syncthreads();
     }
 #pragma unroll
     for (int k = 0; k < n_cell; ++k) {
+        if (tid + k*CUDA_CACHE_BLOCK_SIZE < n_expert) {
+            tmp->named[ask.layer & 1][tid + k*CUDA_CACHE_BLOCK_SIZE] = named[k];
+        }
         if (best[k] < n_bin) {
             const int i = atomicAdd(&n_sel, 1);
             if (i < n_max) {
@@ -1142,6 +1161,7 @@ static __device__ __forceinline__ void cache_ask(const ahead_ask & ask, const in
     __atomic_thread_fence(__ATOMIC_RELEASE);
     __syncthreads();
     if (tid == 0) {
+        tmp->n_named[ask.layer & 1] = ask.n_tokens;
         tmp->first = head;
         tmp->head  = head + min(n_keep, CUDA_AHEAD_MAX);
         __atomic_store_n(&box->head, head + min(n_keep, CUDA_AHEAD_MAX), __ATOMIC_RELEASE);
@@ -1277,10 +1297,39 @@ static __device__ __forceinline__ void cache_take(const int32_t * GGML_CUDA_REST
     }
 }
 
+// ids: the experts that the n_tokens tokens of the layer took
+static __device__ __forceinline__ void cache_learn(const int32_t * GGML_CUDA_RESTRICT ids, const int n_used, const int n_tokens, const int n_expert,
+        const uint32_t layer, ahead_scratch * tmp) {
+    __shared__ uint32_t taken[CUDA_AHEAD_MAX_EXPERT];
+
+    const int tid = threadIdx.x;
+    for (int e = tid; e < n_expert; e += blockDim.x) {
+        taken[e] = 0;
+    }
+    __syncthreads();
+    if (tmp->n_named[layer & 1] != n_tokens) {
+        return; // the last layer may have only the tokens with an output
+    }
+    for (int i = tid; i < n_used*n_tokens; i += blockDim.x) {
+        const int e = ids[i];
+        if (e >= 0 && e < n_expert) {
+            atomicOr(&taken[e], 1u << (i/n_used));
+        }
+    }
+    __syncthreads();
+    for (int e = tid; e < n_expert; e += blockDim.x) {
+        const uint32_t named = tmp->named[layer & 1][e];
+        const int      d     = __popc(taken[e] & ~named) - __popc(named & ~taken[e]);
+        if (d != 0) {
+            tmp->learned[layer][e] = fminf(fmaxf(tmp->learned[layer][e] + CUDA_AHEAD_LEARN*d, -0.5f), 0.5f);
+        }
+    }
+}
+
 // the copies for a layer, then the requests for the next one and the book op of the layer (il < 0: none) in blocks of their own
 template <typename T, int n_own>
 static __global__ void cache_step(const int32_t * fills, const cache_fill_banks banks, const int n, const uint32_t layer, const ahead_ask ask,
-        const cache_state st, const int il, ahead_box * box, ahead_scratch * tmp, const char * slots, const int64_t slot_size) {
+        const int32_t * ids, const int n_tokens, const int n_expert, const cache_state st, const int il, ahead_box * box, ahead_scratch * tmp, const char * slots, const int64_t slot_size) {
     const int block = blockIdx.x;
     if (block < CUDA_AHEAD_FILL_BLOCKS) {
         cache_take(fills, banks, n, layer, n_own > 0, block, box, tmp, slots, slot_size);
@@ -1288,8 +1337,12 @@ static __global__ void cache_step(const int32_t * fills, const cache_fill_banks 
         if (il >= 0) {
             cache_book_run(st, il);
         }
+    } else if (block == CUDA_AHEAD_FILL_BLOCKS + 1) {
+        if (layer != CUDA_AHEAD_NO_LAYER) {
+            cache_learn(ids, n/n_tokens, n_tokens, n_expert, layer, tmp);
+        }
     } else if constexpr (n_own > 0) {
-        cache_ask<T, n_own>(ask, block - CUDA_AHEAD_FILL_BLOCKS - 1, box, tmp);
+        cache_ask<T, n_own>(ask, block - CUDA_AHEAD_FILL_BLOCKS - 2, box, tmp);
     }
 }
 
@@ -1320,6 +1373,7 @@ struct ggml_cuda_internal_ahead {
     std::vector<std::pair<const char *, uint32_t>> open; // layers asked for and not filled yet by the graph that is being launched: see layer_of
     const ggml_tensor * ask = nullptr;                   // the op that the next launch takes along
     cache_fill_banks    ask_banks = {};
+    int                 n_expert  = 0;
 
     std::mutex                    mutex;
     std::condition_variable       cv;
@@ -1376,7 +1430,7 @@ struct ggml_cuda_internal_ahead {
         return true;
     }
 
-    // the number of a layer in the requests, by the host address of its experts
+    // the number of a layer in the requests, by the host address of its experts. The layers of a graph are numbered in their order
     uint32_t layer_of(const cache_fill_banks & banks) {
         std::lock_guard<std::mutex> lock(mutex);
         for (size_t i = 0; i < layers.size(); ++i) {
@@ -1564,6 +1618,10 @@ static cache_fill_banks cache_ahead_banks(const ggml_cgraph * cgraph, const int 
 static void cache_step_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * fills, const cache_fill_banks & banks, const uint32_t layer,
         const ggml_tensor * book) {
     ggml_cuda_internal_ahead & ahead = *ctx.internal_async->ahead;
+    const ggml_tensor * ids = fills->src[0]->src[0]; // of the lookup
+    if (ahead.ask != nullptr) {
+        ahead.n_expert = (int) ahead.ask->src[1]->ne[1];
+    }
 
     cache_state st = {};
     int         il = -1;
@@ -1575,9 +1633,10 @@ static void cache_step_launch(ggml_backend_cuda_context & ctx, const ggml_tensor
     ahead_ask ask = {};
     const auto run = [&](auto type, auto n_own) {
         constexpr int n_ask = decltype(n_own)::value > 0 ? CUDA_AHEAD_BLOCKS : 0;
-        const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_AHEAD_FILL_BLOCKS + 1 + n_ask), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
+        const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_AHEAD_FILL_BLOCKS + 2 + n_ask), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
         ggml_cuda_kernel_launch((cache_step<decltype(type), decltype(n_own)::value>), launch_params,
-            (const int32_t *) fills->data, banks, (int) fills->ne[0], layer, ask, st, il, ahead.box, ahead.tmp, (const char *) ahead.slots, ahead.slot_size);
+            (const int32_t *) fills->data, banks, (int) fills->ne[0], layer, ask,
+            (const int32_t *) ids->data, (int) ggml_nrows(ids), ahead.n_expert, st, il, ahead.box, ahead.tmp, (const char *) ahead.slots, ahead.slot_size);
     };
 
     const ggml_tensor * op = ahead.ask;
@@ -2030,7 +2089,7 @@ int ggml_cuda_internal_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
 #ifdef GGML_CUDA_INTERNAL_CACHE_AHEAD
     if (ctx.internal_async->ahead && cache_is_op(cgraph->nodes[i], "ggml_internal_cache_ahead")) {
         const cache_fill_banks banks = cache_ahead_banks(cgraph, i);
-        if (banks.n > 1) {
+        if (banks.n > 1 && ctx.internal_async->ahead->layer_of(banks) < CUDA_AHEAD_MAX_LAYERS) {
             // the next copies take it along: x is still there, the layer adds its output to it
             ctx.internal_async->ahead->ask       = cgraph->nodes[i];
             ctx.internal_async->ahead->ask_banks = banks;
