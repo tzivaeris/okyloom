@@ -907,7 +907,7 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
     }
 
     // a decode step (one token per sequence) must be a small ubatch
-    const uint32_t n_tokens = moe_cache->borrow_n_tokens();
+    uint32_t n_tokens = moe_cache->borrow_n_tokens();
     if (n_tokens == 0) {
         LLAMA_LOG_INFO("%s: the MoE cache does not use the compute buffer: every ubatch copies the host experts to the device\n", __func__);
         return res;
@@ -915,6 +915,17 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
     if (std::min(cparams.n_ctx, cparams.n_ubatch) <= n_tokens || cparams.n_seq_max > n_tokens) {
         LLAMA_LOG_INFO("%s: the MoE cache does not use the compute buffer: needs n_ubatch > %u and n_seq_max <= %u\n", __func__, n_tokens, n_tokens);
         return res;
+    }
+
+    // a chat adds a few hundred tokens at a time: they must not cost the experts that were cached in the compute buffer, so with
+    // a large ubatch the medium ones leave them alone too
+    {
+        const char * env = getenv("LLAMA_MOE_CACHE_BORROW_KEEP");
+        const uint32_t n_keep = env ? (uint32_t) std::max(atoi(env), 0) : 1024;
+        if (n_keep > n_tokens && std::min(cparams.n_ctx, cparams.n_ubatch) >= 2*n_keep) {
+            n_tokens = n_keep;
+            moe_cache->borrow_keep(n_keep);
+        }
     }
 
     // the buffers of the new scheduler are still empty, so this reserve gives the size that the small ubatches need

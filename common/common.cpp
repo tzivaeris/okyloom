@@ -1463,15 +1463,20 @@ void common_moe_cache_fit(common_params & params) {
 
     std::string line_placement = "kept as given";
     if (!placement_user) {
+        // a model that is wholly on the device needs less room to spare than a cache, whose uploads take scratch memory: half the margin
+        // is enough, and a cache in its place would only be slower
         bool fits = true;
         int64_t free_sum = 0;
         int64_t used_sum = 0;
         for (size_t i = 0; i < m.devs.size(); i++) {
-            fits      = fits && room_dev(m, i) + 64*MiB >= 0;
+            fits      = fits && room_dev(m, i) + 64*MiB + margin(i)/2 >= 0;
             free_sum += m.mem[i].free;
             used_sum += used(m.mem[i]);
         }
         if (fits && size_user == 0) {
+            for (size_t & target : params.fit_params_target) {
+                target /= 2; // for --fit, which runs after this and would move layers to the CPU
+            }
             LOG_INF("%s: the model fits in the device memory (%" PRId64 " of %" PRId64 " MiB free), no experts are kept in the CPU and the MoE cache is not used\n",
                 __func__, used_sum/MiB, free_sum/MiB);
             return;

@@ -90,3 +90,15 @@ llama.cpp is MIT; its LICENSE stays. Our changes are MIT too.
   on the device (1%).
 - Next: gate and up of the shared expert have different types and are not fused, alpha and beta of the linear attention in one product,
   a smaller margin with a drafter (1 GB gives 4%), experts of the next draft fetched while the drafter runs.
+
+## Speed in a chat of an agent (2026-12-24)
+
+24 coding tasks, twice, Qwen4 35B-A3B from the same file through Ollama and through Okyloom, showed what the speed runs had missed:
+
+- With 128K of context the model still fits on a 24 GB card with 1.2 GB to spare, but not with the margin of 2 GB, so Okyloom set up its cache of
+  experts for nothing: 70 tokens a second instead of 92. A model that fits wholly now needs half the margin. 70 requests of up to 100K tokens
+  in 8 minutes: the memory in use stayed the same and no reply was slow.
+- Every prompt of more than 31 tokens overwrote the experts in the compute buffer, so each tool result cost 0.1 to 0.2 s and the first tokens
+  after it were slow. Prompts of up to 1024 tokens leave them alone now (`LLAMA_MOE_CACHE_BORROW_KEEP`): Mistral 5 Nano reads the turns of
+  a chat 15% faster and writes 6% faster, Qwen3.8-Flash-Next writes 4% faster.
+- Measure turns of a chat (20 to 2,000 new tokens, 120 written) beside long prompts and long replies.

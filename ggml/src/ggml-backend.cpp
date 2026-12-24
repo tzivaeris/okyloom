@@ -2124,15 +2124,6 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
 
     struct ggml_cgraph * graph_copy = &sched->graph;
 
-    for (int b = 0; b < sched->n_backends; b++) {
-        for (struct ggml_tensor * slot : slots[b]) {
-            if (slot != NULL) {
-                sched->leaf_backend_ids[graph_copy->n_leafs] = b;
-                graph_copy->leafs[graph_copy->n_leafs++] = slot;
-            }
-        }
-    }
-
     int n_dep_nodes_added = 0;
 
     for (int i = 0; i < sched->n_splits; i++) {
@@ -2240,6 +2231,16 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
         sched->leaf_backend_ids[graph_copy->n_leafs] = tensor_backend_id(leaf);
         assert(graph_copy->size > graph_copy->n_leafs);
         graph_copy->leafs[graph_copy->n_leafs++] = leaf;
+    }
+
+    // after the leafs of the graph: experts that are kept from graph to graph must stay at their place, with or without slots
+    for (int b = 0; b < sched->n_backends; b++) {
+        for (struct ggml_tensor * slot : slots[b]) {
+            if (slot != NULL) {
+                sched->leaf_backend_ids[graph_copy->n_leafs] = b;
+                graph_copy->leafs[graph_copy->n_leafs++] = slot;
+            }
+        }
     }
 
     // set ids for all splits

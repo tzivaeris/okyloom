@@ -1209,7 +1209,8 @@ struct llama_moe_cache::impl {
 
     bool warmup_done = false; // set once, so re-reserves do not refill the cache
 
-    uint32_t borrow_n_tokens = 0; // the graphs of ubatches up to this size keep the banks
+    uint32_t borrow_n_tokens = 0; // the graphs of ubatches up to this size look up the experts of the cache
+    uint32_t borrow_n_keep   = 0; // the graphs of ubatches up to this size keep the banks, those that do not look them up copy the experts from them
     // the banks of the graph being built: build_borrow sets it at the start of each graph, read it only until that graph is reset
     const borrow_input * borrow_build = nullptr;
     bool borrow_warned = false; // the banks moved between small ubatches
@@ -1242,6 +1243,7 @@ struct llama_moe_cache::impl {
         while (borrow_n_tokens > 0 && offloads(borrow_n_tokens)) {
             borrow_n_tokens--;
         }
+        borrow_n_keep = borrow_n_tokens;
 
         // Deduplicate physical expert weight tensors across looped virtual layers (e.g. inkling2_loop)
         struct physical_owner {
@@ -2413,8 +2415,8 @@ struct llama_moe_cache::impl {
         }
         const binding & b = *pb;
         const group & g = groups[layers[b.il].ig];
-        // the large ubatches overwrite the borrowed banks
-        if (is_borrowed(layers[b.il].ig)) {
+        // the large ubatches overwrite the borrowed banks (see borrow_prepare)
+        if (is_borrowed(layers[b.il].ig) && g.borrow.buf == nullptr) {
             return 0;
         }
         // a graph that looks up this group on the device: the host does not know the cache
@@ -2769,8 +2771,8 @@ struct llama_moe_cache::impl {
                 n_slots  += src.n_slots;
             }
         }
-        LLAMA_LOG_INFO("%s: %s: moved %d layers to the compute buffer, %d slots (%.2f MiB), for ubatches of up to %u tokens\n", __func__,
-            name, n_layers, n_slots, devices[id].borrow_bytes/1024.0/1024.0, borrow_n_tokens);
+        LLAMA_LOG_INFO("%s: %s: moved %d layers to the compute buffer, %d slots (%.2f MiB), kept by ubatches of up to %u tokens\n", __func__,
+            name, n_layers, n_slots, devices[id].borrow_bytes/1024.0/1024.0, borrow_n_keep);
     }
 
     // move the last n_move layers of group igs to a new group with n_slots slots in the compute buffer
@@ -2859,7 +2861,7 @@ struct llama_moe_cache::impl {
             return;
         }
         auto inp = std::make_unique<borrow_input>(this);
-        const bool small = decoder && !g.cparams.training && g.ubatch.n_tokens > 0 && g.ubatch.n_tokens <= borrow_n_tokens;
+        const bool small = decoder && !g.cparams.training && g.ubatch.n_tokens > 0 && g.ubatch.n_tokens <= borrow_n_keep;
         for (size_t ig = 0; ig < groups.size() && small; ++ig) {
             const group & gb = groups[ig];
             if (!gb.borrow.on) {
@@ -3374,6 +3376,10 @@ uint32_t llama_moe_cache::borrow_n_tokens(const llama_model & model, ggml_backen
         n_tokens--;
     }
     return n_tokens;
+}
+
+void llama_moe_cache::borrow_keep(uint32_t n_tokens) {
+    pimpl->borrow_n_keep = std::max(n_tokens, pimpl->borrow_n_tokens);
 }
 
 std::vector<ggml_backend_t> llama_moe_cache::borrow_backends() const {
