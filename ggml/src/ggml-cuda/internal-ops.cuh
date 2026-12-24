@@ -61,3 +61,6 @@ void ggml_cuda_internal_ahead_begin(ggml_backend_cuda_context & ctx, const ggml_
 
 // fuse the internal ops starting at node i and return the number of nodes to skip
 int ggml_cuda_internal_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);
+
+// see internal-ops.cu, reached with ggml_backend_reg_get_proc_address
+bool ggml_backend_cuda_gather_rows(ggml_backend_t backend, ggml_tensor * dst, const ggml_tensor * bank, const void * host, const int32_t * rows);

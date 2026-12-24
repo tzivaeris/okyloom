@@ -101,6 +101,12 @@ public:
     // returns the number of experts copied, 0 if expert e is not in the cache or its run there is smaller than min_size bytes
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last, size_t min_size = 0);
 
+    // the same for all the experts of w with used set, those that are not in the cache from host memory. done: dst has them already
+    // ahead: only those that are not in the cache, used is cleared for the others
+    // returns false if w is read from the model files (see upload_experts), then nothing is copied
+    bool gather_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, std::vector<bool> & used,
+            const std::vector<bool> * done = nullptr, bool ahead = false);
+
     // for large batches: queue an upload of size bytes at offset of the host experts w to the copy dst of w with direct I/O
     // returns false if direct I/O is not used for w
     bool upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size);

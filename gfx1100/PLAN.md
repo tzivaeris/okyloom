@@ -144,7 +144,6 @@ Next, by what is left of 13 s of kernels for 28K tokens:
   by 8 tokens work after enabling the indirection of the MMA kernel, but gain 1% only. A kernel for 12 heads and 8 tokens at once could gain about 6%.
 - The concat before the convolution of the linear attention can be left out for large batches as it is for small ones: about 2%.
 - A `10240x4` product takes 34 ms in the library: about 1%.
-- **Prompts of 100 to 1,000 tokens**, the turns of an agent, wait for the uploads of the experts they use: 0.5 to 1.4 s.
 - Inkling 2 Mini reads at 720 tok/s only: not profiled yet.
 
 ## A crash after the first long prompt (2026-12-25)
@@ -155,3 +154,14 @@ Next, by what is left of 13 s of kernels for 28K tokens:
   HDP was flushed after it, none of 42 with a new executable instead. No cost: 89 tok/s and the same memory over 100 requests.
 - To repeat it: a reply of 64 tokens, then a prompt of 2,200 tokens, on a fresh server each time, `LLAMA_GRAPH_REUSE_DISABLE=1` for more updates.
   Tests that begin with a long prompt do not find it.
+
+## Short prompts (2026-12-25)
+
+The turns of an agent, 39 different texts, Qwen3.8-Flash-Next with its drafter: 140 tokens in 0.57 instead of 0.71 s, 410 in 0.91 instead of 1.08,
+1,130 in 1.24 instead of 1.61. Same probabilities bit for bit. Mistral 5 Nano: 1,100 tokens in 1.36 instead of 1.53 s, shorter ones as before.
+
+- A prompt of 540 tokens computed for 0.39 s and copied for 0.75 s: 35,000 small copies. One kernel now gathers all the experts that a tensor needs, from
+  the cache and from RAM (`ggml_backend_cuda_gather_rows`). It needs the experts in locked RAM, else the copies stay as they were.
+- After a reply only the card knew which experts it holds. The host now asks for that before it copies.
+- Above 1,024 tokens the experts that the last prompts used often are uploaded before the ids are known: they are 230 to 280 of the 306 that a layer uses.
+- Not below 1,024: the memory for these uploads takes 1 GB from the experts kept for writing, which then is 3% slower, for 0.1 s a turn.

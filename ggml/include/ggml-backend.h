@@ -404,6 +404,9 @@ extern "C" {
     // the callback queues the upload of the whole tensor and returns true, or returns false to leave it to the copy of the split
     GGML_API void                 ggml_backend_sched_set_ahead_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 
+    // batches of up to n_tokens tokens get no uploads ahead: the memory of these uploads is allocated for the whole graph
+    GGML_API void                 ggml_backend_sched_set_ahead_min_tokens(ggml_backend_sched_t sched, int64_t n_tokens);
+
     // Set a callback to be called when the inputs weights of a split are being copied
     GGML_API void                 ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data);
 

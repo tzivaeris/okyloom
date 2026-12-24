@@ -883,6 +883,7 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     if (const char * env = getenv("LLAMA_EXPERTS_AHEAD"); env == nullptr || atoi(env) != 0) {
         ggml_backend_sched_set_ahead_callback(sched.get(), sched_upload_experts, this);
+        ggml_backend_sched_set_ahead_min_tokens(sched.get(), ahead_min_tokens);
     }
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
@@ -925,6 +926,10 @@ std::vector<std::pair<ggml_backend_t, size_t>> llama_context::moe_cache_borrow_r
         if (n_keep > n_tokens && std::min(cparams.n_ctx, cparams.n_ubatch) >= 2*n_keep) {
             n_tokens = n_keep;
             moe_cache->borrow_keep(n_keep);
+
+            // the slots of their uploads would take the room of the experts that they leave alone
+            ahead_min_tokens = n_keep;
+            ggml_backend_sched_set_ahead_min_tokens(sched.get(), ahead_min_tokens);
         }
     }
 
@@ -3555,6 +3560,12 @@ ggml_status llama_context::graph_compute(
     return status;
 }
 
+// the layer of a weight, -1 if its name has none
+static int32_t llama_expert_layer(const ggml_tensor * w) {
+    int32_t il = -1;
+    return sscanf(w->name, "blk.%d.", &il) == 1 ? il : -1;
+}
+
 bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
     auto * lctx = static_cast<llama_context *>(user_data);
 
@@ -3593,15 +3604,31 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         ggml_backend_synchronize(backend);
 
         st.used.assign(n_expert, false);
+        std::vector<int32_t> count(n_expert, 0);
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
                 GGML_ASSERT(id >= 0 && id < n_expert);
                 st.used[id] = true;
+                count[id]++;
             }
         }
 
+        if (const int32_t il = llama_expert_layer(src); il >= 0 && ids->ne[1] >= 64) {
+            expert_rate & r = lctx->expert_rates[il];
+            r.rate.resize(n_expert, 0.0f);
+            for (int64_t e = 0; e < n_expert; e++) {
+                r.rate[e] = 0.9f*r.rate[e] + 0.1f*count[e]/ids->ne[1];
+            }
+            r.weight = 0.9f*r.weight + 0.1f;
+        }
+
         st.ids = ids;
+    }
+
+    const auto it_ahead = st.ahead.find(dst);
+    if (lctx->moe_cache && lctx->moe_cache->gather_experts(backend, src, dst, st.used, it_ahead != st.ahead.end() ? &it_ahead->second : nullptr)) {
+        return true;
     }
 
     // group consecutive experts and copy them together
@@ -3650,13 +3677,41 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
 
 // all the experts of src, the long runs of the MoE cache from device memory
 bool llama_context::sched_upload_experts(ggml_backend_t backend, const ggml_tensor * src, ggml_tensor * dst, ggml_cgraph * graph, void * user_data) {
-    GGML_UNUSED(graph);
     auto * lctx = static_cast<llama_context *>(user_data);
     if (lctx->moe_cache && lctx->moe_cache->reads_files(src)) {
         return false;
     }
 
     const int64_t n_expert    = src->ne[2];
+
+    // not all the experts are used
+    const ggml_tensor * ids = ggml_graph_node(graph, 0)->src[2];
+    if (ggml_nelements(ids) < 64*n_expert) {
+        auto & st = lctx->copy_experts;
+        if (!lctx->moe_cache) {
+            return false;
+        }
+
+        // the ids are known since the first tensor of the layer
+        if (st.ids == ids) {
+            return lctx->moe_cache->gather_experts(backend, src, dst, st.used);
+        }
+
+        // upload those that are likely used, sched_copy_experts adds the others: 2.5 expected choices, as the tokens of a prompt choose alike
+        const auto it = lctx->expert_rates.find(llama_expert_layer(src));
+        if (it == lctx->expert_rates.end()) {
+            return false;
+        }
+        std::vector<bool> likely(n_expert);
+        for (int64_t e = 0; e < n_expert; e++) {
+            likely[e] = it->second.rate[e]*ids->ne[1] >= 2.5f*it->second.weight;
+        }
+        if (lctx->moe_cache->gather_experts(backend, src, dst, likely, nullptr, /*ahead =*/ true)) {
+            st.ahead[dst] = std::move(likely);
+        }
+        return false;
+    }
+
     const size_t  expert_size = src->nb[2];
 
     // a cached run shorter than this is uploaded with its neighbours: thousands of small copies take longer than the bytes they spare

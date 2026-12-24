@@ -1302,6 +1302,7 @@ struct ggml_backend_sched {
     ggml_backend_event_t ahead_done    [GGML_SCHED_MAX_BACKENDS][GGML_SCHED_AHEAD_EVENTS]; // the copies are uploaded
     int                  ahead_next    [GGML_SCHED_MAX_BACKENDS]; // uploads queued so far
     int                  ahead_splits; // how many splits before its own an upload starts
+    int64_t              ahead_min_tokens; // no slots for batches up to this size
 };
 
 #define hash_id(tensor) ggml_hash_find_or_insert(&sched->hash_set, tensor)
@@ -1346,14 +1347,20 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
 }
 
 // the experts of a large batch: almost all of them are used, so the upload need not wait for the ids
-// below 32 choices per expert (1600 tokens with 10 of 512 experts) the experts that are used take less time to upload than all of them
+// below 64 choices per expert (3300 tokens with 10 of 512 experts) the callback uploads a part of them (see ggml_backend_sched_n_ahead)
 static bool ggml_backend_sched_can_upload_ahead(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split, int input_id, const struct ggml_tensor * first) {
     if (sched->callback_ahead == NULL || sched->n_copies > 1 || !split->inputs[input_id].is_split_copy) {
         return false;
     }
     const struct ggml_tensor * input = split->inputs[input_id].tensor;
     return first->op == GGML_OP_MUL_MAT_ID && first->src[0] == split->inputs[input_id].copy && ggml_backend_sched_is_host_weight(input) &&
-        ggml_nelements(first->src[2]) >= 32*input->ne[2];
+        ggml_nelements(first->src[2]) >= 2*input->ne[2] && first->src[2]->ne[1] > sched->ahead_min_tokens;
+}
+
+// a batch that uses almost all the experts starts the uploads as early as it can. A smaller one uploads the experts that are likely used and the
+// others once the ids are known, two splits ahead
+static int ggml_backend_sched_n_ahead(ggml_backend_sched_t sched, const struct ggml_tensor * first) {
+    return ggml_nelements(first->src[2]) >= 64*first->src[0]->ne[2] ? sched->ahead_splits : std::min(sched->ahead_splits, 2);
 }
 
 static void ggml_backend_sched_graph_inputs_grow(ggml_backend_sched_t sched) {
@@ -2064,21 +2071,23 @@ void ggml_backend_sched_split_graph(ggml_backend_sched_t sched, struct ggml_cgra
     size_t slot_size[GGML_SCHED_MAX_BACKENDS][GGML_SCHED_AHEAD_EVENTS] = {};
     for (int i = 0; i < sched->n_splits; i++) {
         struct ggml_backend_sched_split * split = &sched->splits[i];
+        const struct ggml_tensor * first = graph->nodes[split->i_start];
+        const int n_ahead_max = first->op == GGML_OP_MUL_MAT_ID ? ggml_backend_sched_n_ahead(sched, first) : 0;
         int from = i;
-        while (from > 0 && i - from < sched->ahead_splits && sched->splits[from - 1].backend_id == split->backend_id) {
+        while (from > 0 && i - from < n_ahead_max && sched->splits[from - 1].backend_id == split->backend_id) {
             from--;
         }
         split->ahead_from = -1;
         split->ahead_slot = -1;
         for (int j = 0; j < split->n_inputs; j++) {
-            split->inputs[j].ahead    = from < i && ggml_backend_sched_can_upload_ahead(sched, split, j, graph->nodes[split->i_start]);
+            split->inputs[j].ahead    = from < i && ggml_backend_sched_can_upload_ahead(sched, split, j, first);
             split->inputs[j].uploaded = false;
             if (split->inputs[j].ahead) {
                 split->ahead_from = from;
 
                 // the splits take the slots in turn: the one before that used this slot is done when the upload starts
                 const int id   = split->backend_id;
-                const int slot = n_ahead[id]++ % (sched->ahead_splits + 1);
+                const int slot = n_ahead[id]++ % (n_ahead_max + 1);
                 struct ggml_tensor * input_cpy = split->inputs[j].copy;
                 slot_size[id][slot] = std::max(slot_size[id][slot], ggml_backend_buft_get_alloc_size(sched->bufts[id], input_cpy));
                 slot_of.push_back({ input_cpy, id, slot });
@@ -2939,6 +2948,11 @@ void ggml_backend_sched_set_copy_callback(ggml_backend_sched_t sched, ggml_backe
     GGML_ASSERT(sched);
     sched->callback_copy = callback;
     sched->callback_copy_user_data = user_data;
+}
+
+void ggml_backend_sched_set_ahead_min_tokens(ggml_backend_sched_t sched, int64_t n_tokens) {
+    GGML_ASSERT(sched);
+    sched->ahead_min_tokens = n_tokens;
 }
 
 void ggml_backend_sched_set_ahead_callback(ggml_backend_sched_t sched, ggml_backend_sched_copy_callback callback, void * user_data) {

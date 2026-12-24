@@ -455,12 +455,26 @@ private:
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
 
+        // the experts of a copy that were uploaded before the ids were known
+        std::map<const ggml_tensor *, std::vector<bool>> ahead;
+
         void reset() {
             ids = nullptr;
             ids_data.clear();
             used.clear();
+            ahead.clear();
         }
     };
+
+    // how often the last prompts of a medium size chose each expert of a layer, per token: tells which ones the next prompt likely uses
+    struct expert_rate {
+        std::vector<float> rate;
+        float              weight = 0.0f;
+    };
+
+    std::map<int32_t, expert_rate> expert_rates;
+
+    int64_t ahead_min_tokens = 0; // see ggml_backend_sched_set_ahead_min_tokens
 
     copy_experts_info copy_experts;
 

@@ -1,6 +1,7 @@
 #include "common-context.cuh"
 #include "common-launch.cuh"
 #include "internal-ops.cuh"
+#include "ggml-backend-impl.h"
 #include "top-k-mask.cuh"
 
 #include <algorithm>
@@ -604,6 +605,44 @@ static __global__ void cache_fill(const int32_t * fills_ptr, const cache_fill_ba
     }
 }
 
+// ggml_backend_cuda_gather_rows: the rows of a tensor that a batch reads, from rows of a tensor on the device and from host memory
+// two kernels instead of a copy per run of rows: a batch of some hundred tokens needs more than a hundred runs of a tensor
+constexpr int GATHER_ROWS_MAX = 960; // the list is a kernel argument, at most 4 KiB with the others
+constexpr int GATHER_ROWS_PAD = 512; // MMQ reads past the end of a row: the start of the next row follows it
+
+struct gather_rows_list {
+    int     n;
+    int16_t dst[GATHER_ROWS_MAX];
+    int16_t src[GATHER_ROWS_MAX]; // -1: only the padding of the row before
+};
+
+static __global__ void gather_rows(const gather_rows_list list, const char * src, char * dst, const int64_t row_size) {
+    const int64_t i0 = (int64_t) blockIdx.x*blockDim.x + threadIdx.x;
+    const int64_t di = (int64_t) gridDim.x*blockDim.x;
+
+    for (int k = 0; k < list.n; ++k) {
+        const bool    pad   = list.src[k] < 0;
+        const int4  * s     = (const int4 *) (src + (pad ? list.dst[k] : list.src[k])*row_size);
+        int4        * d     = (int4 *)       (dst + list.dst[k]*row_size);
+        const int64_t n_vec = (pad ? GATHER_ROWS_PAD : row_size)/16;
+
+        int64_t i = i0;
+        for (; i + 3*di < n_vec; i += 4*di) {
+            const int4 a0 = s[i + 0*di];
+            const int4 a1 = s[i + 1*di];
+            const int4 a2 = s[i + 2*di];
+            const int4 a3 = s[i + 3*di];
+            d[i + 0*di] = a0;
+            d[i + 1*di] = a1;
+            d[i + 2*di] = a2;
+            d[i + 3*di] = a3;
+        }
+        for (; i < n_vec; i += di) {
+            d[i] = s[i];
+        }
+    }
+}
+
 // ggml_internal_cache_fill: copy rows from host memory to rows of a tensor
 // args: fills I32 [n, 2 or more]: the row of the tensor, then the row of the host memory to copy there, -1 for none
 //       rows  any type, the rows are the slices of dimension dim
@@ -623,6 +662,49 @@ static bool ggml_cuda_internal_host_mapped(const void * ptr) {
         return false;
     }
     return attr.type == cudaMemoryTypeHost && attr.devicePointer == ptr;
+}
+
+// rows[e]: the row of bank with row e of dst, -1 to read it at host, -2 if it is not needed, -3 if dst has it already
+// bank may be nullptr without rows from it
+// false if nothing was queued: the caller copies the rows itself
+bool ggml_backend_cuda_gather_rows(ggml_backend_t backend, ggml_tensor * dst, const ggml_tensor * bank, const void * host, const int32_t * rows) {
+    const int64_t n        = dst->ne[2];
+    const int64_t row_size = dst->nb[2];
+    if (!ggml_backend_is_cuda(backend) || !cache_ops_supported() || n > GATHER_ROWS_MAX || row_size % 16 != 0 || row_size < GATHER_ROWS_PAD ||
+            ((uintptr_t) host | (uintptr_t) dst->data | (bank ? (uintptr_t) bank->data : 0)) % 16 != 0 ||
+            (bank && bank->nb[2] != dst->nb[2]) || !ggml_cuda_internal_host_mapped(host)) {
+        return false;
+    }
+
+    gather_rows_list from_bank = {};
+    gather_rows_list from_host = {};
+    for (int64_t e = 0; e < n; ++e) {
+        gather_rows_list & l = rows[e] >= 0 ? from_bank : from_host;
+        if (rows[e] >= 0) {
+            if (rows[e] > INT16_MAX) {
+                return false;
+            }
+            l.src[l.n] = (int16_t) rows[e];
+        } else if (rows[e] == -1) {
+            l.src[l.n] = (int16_t) e;
+        } else if (e > 0 && rows[e - 1] >= -1) {
+            l.src[l.n] = -1;
+        } else {
+            continue;
+        }
+        l.dst[l.n++] = (int16_t) e;
+    }
+
+    ggml_backend_cuda_context & ctx = *(ggml_backend_cuda_context *) backend->context;
+    ggml_cuda_set_device(ctx.device);
+    if (from_bank.n > 0) {
+        gather_rows<<<128, CUDA_CACHE_BLOCK_SIZE, 0, ctx.stream()>>>(from_bank, (const char *) bank->data, (char *) dst->data, row_size);
+    }
+    if (from_host.n > 0) {
+        gather_rows<<<CUDA_CACHE_FILL_BLOCKS, CUDA_CACHE_BLOCK_SIZE, 0, ctx.stream()>>>(from_host, (const char *) host, (char *) dst->data, row_size);
+    }
+    CUDA_CHECK(cudaGetLastError());
+    return true;
 }
 
 static bool ggml_cuda_internal_cache_fill_supported(const ggml_tensor * op) {

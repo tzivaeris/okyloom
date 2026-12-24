@@ -1170,6 +1170,7 @@ struct llama_moe_cache::impl {
     std::vector<moe_cache_reader::range> uploads;
     moe_cache_pins pins;
     std::vector<uint8_t> staging; // see read_upload
+    std::vector<int32_t> gather_list; // see gather_experts
 
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
@@ -2403,33 +2404,128 @@ struct llama_moe_cache::impl {
         return b.scales[kind];
     }
 
-    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last, size_t min_size) {
+    // the slots of the experts of w that a graph without a lookup can read from the cache, at least g->n_slots for the others
+    // nullptr if it cannot read the cache. wait: get the state of the cache from the device if a graph changed it there
+    const int32_t * readable_slots(ggml_backend_t backend, const ggml_tensor * w, bool wait, const binding ** pb, group ** pg) {
         // by device: the uploads ahead run on a second backend of it
         const auto it_dev = std::find_if(devices.begin(), devices.end(), [&](const device & d) { return ggml_backend_get_device(d.backend) == ggml_backend_get_device(backend); });
         if (it_dev == devices.end()) {
-            return 0;
+            return nullptr;
         }
-        const binding * pb = find_binding_dev(w, (int32_t) (it_dev - devices.begin()));
-        if (pb == nullptr) {
+        *pb = find_binding_dev(w, (int32_t) (it_dev - devices.begin()));
+        if (*pb == nullptr) {
+            return nullptr;
+        }
+        const layer & l = layers[(*pb)->il];
+        group & g = groups[l.ig];
+        // the large ubatches overwrite the borrowed banks (see borrow_prepare)
+        if (is_borrowed(l.ig) && g.borrow.buf == nullptr) {
+            return nullptr;
+        }
+        // the small ubatches before this one looked up this group on the device
+        if (g.dev.dev_newer) {
+            if (!wait) {
+                return nullptr;
+            }
+            download(g);
+        }
+        *pg = &g;
+
+        // large batches only read the cache, so the experts used in generation stay in it
+        return g.lru.slot_map[l.phys_il >= 0 ? l.phys_il : (*pb)->il];
+    }
+
+    // see llama_moe_cache::gather_experts
+    bool gather_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, std::vector<bool> & used, const std::vector<bool> * done, bool ahead) {
+        typedef bool (*gather_rows_t)(ggml_backend_t, ggml_tensor *, const ggml_tensor *, const void *, const int32_t *);
+        ggml_backend_dev_t dev = ggml_backend_get_device(backend);
+        ggml_backend_reg_t reg = dev != nullptr ? ggml_backend_dev_backend_reg(dev) : nullptr;
+        const auto gather_rows = reg != nullptr ? (gather_rows_t) ggml_backend_reg_get_proc_address(reg, "ggml_backend_gather_rows") : nullptr;
+        if (reader && !pins.has(w)) {
+            return false;
+        }
+
+        // the device is idle now, it is not when the next layers are uploaded ahead
+        if (!ahead) {
+            for (group & g : groups) {
+                download(g);
+            }
+        }
+
+        const binding * pb = nullptr;
+        group         * pg = nullptr;
+        const int32_t * slots = readable_slots(backend, w, !ahead, &pb, &pg);
+
+        size_t n_hits = 0;
+        size_t n_host = 0;
+        gather_list.resize(used.size());
+        for (size_t e = 0; e < used.size(); ++e) {
+            const bool hit = used[e] && slots != nullptr && slots[e] < pg->n_slots;
+            if (hit && ahead) {
+                used[e] = false;
+            }
+            if (!used[e]) {
+                gather_list[e] = -2;
+            } else if (done != nullptr && (*done)[e]) {
+                gather_list[e] = -3;
+            } else {
+                gather_list[e] = hit ? slots[e] : -1;
+                n_hits += hit;
+                n_host += !hit;
+            }
+        }
+        stats_copy.hits  += n_hits;
+        stats_copy.bytes += n_hits*w->nb[2];
+
+        if (n_hits + n_host == 0 || (gather_rows != nullptr &&
+                gather_rows(backend, dst, n_hits > 0 ? pg->banks[pb->ip] : nullptr, w->data, gather_list.data()))) {
+            return true;
+        }
+
+        // the device cannot read the host experts where they are: a copy for each run of experts
+        const size_t  size = w->nb[2];
+        const int64_t n    = (int64_t) gather_list.size();
+        for (int64_t e = 0; e < n; ) {
+            const int32_t row = gather_list[e];
+            int64_t next = e + 1;
+            if (row == -1) {
+                while (next < n && gather_list[next] == -1) {
+                    next++;
+                }
+            } else if (row >= 0) {
+                while (next < n && gather_list[next] == row + (next - e)) {
+                    next++;
+                }
+                ggml_tensor * bank = pg->banks[pb->ip];
+                ggml_reset(ctx_views.get());
+                ggml_tensor * src_view = ggml_view_3d(ctx_views.get(), bank, bank->ne[0], bank->ne[1], next - e, bank->nb[1], bank->nb[2], row*bank->nb[2]);
+                ggml_tensor * dst_view = ggml_view_3d(ctx_views.get(), dst,  dst->ne[0],  dst->ne[1],  next - e, dst->nb[1],  dst->nb[2],  e*dst->nb[2]);
+                ggml_backend_view_init(src_view);
+                ggml_backend_view_init(dst_view);
+                ggml_backend_tensor_copy_async(backend, backend, src_view, dst_view);
+            }
+            // CUDA MMQ reads past the end of an expert: the start of the next one follows it, also if it is not used
+            const size_t pad = row >= -1 && next < n && gather_list[next] == -2 ? std::min<size_t>(size, 512) : 0;
+            if (row == -1) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) w->data + e*size, e*size, (next - e)*size + pad);
+            } else if (pad > 0) {
+                ggml_backend_tensor_set_async(backend, dst, (const uint8_t *) w->data + next*size, next*size, pad);
+            }
+            e = next;
+        }
+        return true;
+    }
+
+    int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last, size_t min_size) {
+        const binding * pb = nullptr;
+        group         * pg = nullptr;
+        // the uploads ahead take long runs only and must not wait for the device
+        const int32_t * slots = readable_slots(backend, w, min_size == 0, &pb, &pg);
+        if (slots == nullptr || slots[e] >= pg->n_slots) {
             return 0;
         }
         const binding & b = *pb;
-        const group & g = groups[layers[b.il].ig];
-        // the large ubatches overwrite the borrowed banks (see borrow_prepare)
-        if (is_borrowed(layers[b.il].ig) && g.borrow.buf == nullptr) {
-            return 0;
-        }
-        // a graph that looks up this group on the device: the host does not know the cache
-        if (g.dev.dev_newer) {
-            return 0;
-        }
-
-        // large batches only read the cache, so the experts used in generation stay in it
-        const int32_t pil = layers[b.il].phys_il >= 0 ? layers[b.il].phys_il : b.il;
-        const int32_t * slots = g.lru.slot_map[pil];
-        if (slots == nullptr || slots[e] >= g.n_slots) {
-            return 0;
-        }
+        const group   & g = *pg;
         int64_t n = 1;
         while (e + n <= last && slots[e + n] < g.n_slots && slots[e + n] == slots[e] + n) {
             n++;
@@ -3363,6 +3459,10 @@ int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor 
 
 bool llama_moe_cache::reads_files(const ggml_tensor * w) const {
     return pimpl->reader && !pimpl->pins.has(w);
+}
+
+bool llama_moe_cache::gather_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, std::vector<bool> & used, const std::vector<bool> * done, bool ahead) {
+    return pimpl->gather_experts(backend, w, dst, used, done, ahead);
 }
 
 bool llama_moe_cache::upload_experts(const ggml_tensor * w, ggml_tensor * dst, size_t offset, size_t size) {
