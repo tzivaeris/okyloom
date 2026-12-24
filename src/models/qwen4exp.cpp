@@ -2,6 +2,7 @@
 #include "llama-impl.h"
 #include "llama-memory-hybrid-idx.h"
 #include "llama-memory-recurrent.h"
+#include "llama-moe-cache.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -595,6 +596,10 @@ llama_model_qwen4exp::graph::graph(const llm_graph_params & params) :
         }
 
         res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+
+        if (moe_cache != nullptr && il + 1 < n_layer) {
+            moe_cache->build_ahead(*this, il + 1, res_hc, model.layers[il + 1].hc_ffn_norm, model.layers[il + 1].ffn_gate_inp, hparams.f_norm_rms_eps);
+        }
 
         hc_mix ffn_mix = build_hc_mix(res_hc,
                 model.layers[il].hc_ffn_norm,

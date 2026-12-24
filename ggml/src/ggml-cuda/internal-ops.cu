@@ -6,6 +6,16 @@
 #include <algorithm>
 #include <chrono>
 #include <thread>
+#include <type_traits>
+
+#ifdef GGML_USE_HIP
+#include <hsa/hsa.h>
+#include <hsa/hsa_ext_amd.h>
+
+#include <condition_variable>
+#include <dlfcn.h>
+#include <mutex>
+#endif // GGML_USE_HIP
 
 #if defined(__x86_64__) || defined(_M_X64)
 #include <emmintrin.h>
@@ -454,10 +464,7 @@ static __global__ void cache_assign(
     }
 }
 
-static __global__ void cache_book(const cache_state st, const int il) {
-    ggml_cuda_pdl_lc();
-    ggml_cuda_pdl_sync();
-
+static __device__ __forceinline__ void cache_book_run(const cache_state & st, const int il) {
     const int n_hit  = st.log[0];
     const int n_miss = st.log[1];
 
@@ -477,6 +484,13 @@ static __global__ void cache_book(const cache_state st, const int il) {
         st.log[1] = 0;
         st.log[2] = 0;
     }
+}
+
+static __global__ void cache_book(const cache_state st, const int il) {
+    ggml_cuda_pdl_lc();
+    ggml_cuda_pdl_sync();
+
+    cache_book_run(st, il);
 }
 
 // ggml_internal_cache_assign: give a cache slot to each selected expert of a layer
@@ -745,6 +759,863 @@ static bool cache_is_fill(const ggml_tensor * node) {
     const char * id = ggml_internal_op_id(node);
     return id != nullptr && strcmp(id, "ggml_internal_cache_fill") == 0;
 }
+
+// ggml_internal_cache_ahead: the missing experts of a layer are copied over the bus while the device computes the layer before it
+//
+// The router of the next layer already gives most of its experts when it reads the residual of the layer before (for Qwen3.8-Flash-Next
+// two thirds of the misses). Three parts:
+//   cache_ask     on the stream of the graph: estimates the experts of a layer and asks for those that are not cached
+//   the thread    on the host, while such a graph runs: has the copy engine of the device (SDMA) copy them to a few staging slots
+//   cache_take    in place of cache_fill: a missing expert comes from its staging slot, and over the bus if it is not there
+// cache_ask, cache_take of the layer before and its ggml_internal_cache_book are the blocks of one kernel, cache_step: what is left to copy over
+// the bus keeps the device waiting anyway.
+// A wrong guess costs time on the bus, never a wrong result: the slots are filled with the experts that the lookup asks for.
+// The device and the host talk through a box in host memory, where each word has one side that writes it. The device reads one word per
+// expert there: a read takes long while the bus is busy. No side waits for the other without a time limit.
+// The copies must not run on the shader cores: a kernel that reads host memory next to the graph slows it down by a fifth, the copy engine by
+// a twentieth.
+#ifdef GGML_USE_HIP
+#define GGML_CUDA_INTERNAL_CACHE_AHEAD
+
+#define CUDA_AHEAD_SLOTS       64   // staging slots, a power of 2
+#define CUDA_AHEAD_MAX         24   // experts asked for per layer: two layers fit in the slots
+#define CUDA_AHEAD_BLOCKS      64
+#define CUDA_AHEAD_FILL_BLOCKS 64   // they copy from the staging slots, the first CUDA_CACHE_FILL_BLOCKS of them over the bus
+// each step of a kernel here issues all its loads before it uses the first one: a kernel this small is bound by the latency of the memory
+#define CUDA_AHEAD_COPIES      1    // tensors that the copy engine has at a time: a layer that needs the bus waits for no more than these, and more are no faster
+#define CUDA_AHEAD_MAX_TOKENS  8
+#define CUDA_AHEAD_MAX_STREAMS 4
+#define CUDA_AHEAD_MAX_USED    16
+#define CUDA_AHEAD_MAX_EMBD    4096
+#define CUDA_AHEAD_MAX_EXPERT  1024
+#define CUDA_AHEAD_NO_LAYER    0xffffu
+#define CUDA_AHEAD_COPY_TICKS   (200*1000LL) // of the 100 MHz clock: the longest wait for a copy that has started
+#define CUDA_AHEAD_GRAPH_MS     250          // the longest time that the thread serves a graph
+
+// in host memory that both sides see at once
+struct ahead_box {
+    // written by the device
+    uint32_t head;      // requests made
+    uint32_t first;     // the requests before this one are not needed any more
+    uint32_t n_fill;    // layers filled
+    uint32_t hold;      // a fill copies over the bus: no new copies meanwhile
+    uint32_t key[CUDA_AHEAD_SLOTS]; // request r has slot r % CUDA_AHEAD_SLOTS: the layer in the thread's list << 16 | the expert
+    // written by the host
+    alignas(128) uint32_t state[CUDA_AHEAD_SLOTS]; // 2*r + 1 while request r is copied, 2*r + 2 when it is there
+};
+
+// in device memory
+struct ahead_scratch {
+    uint32_t n_block;   // blocks of cache_ask that are done
+    uint32_t n_fill;
+    uint32_t head;
+    uint32_t first;     // the first request of the last layer that was asked for
+    uint32_t key[CUDA_AHEAD_SLOTS]; // of the requests that no fill has looked for yet
+    uint32_t req[CUDA_AHEAD_SLOTS];
+    uint32_t found;     // the first block of cache_take has written from and want
+    uint32_t n_done;    // blocks of cache_take that have read them
+    uint32_t may_ask;   // cache_take has read the requests of its layer: cache_ask may add those of the next one
+    int32_t  from[CUDA_CACHE_BLOCK_SIZE]; // slot of each expert, -1: host memory
+    uint32_t want[CUDA_CACHE_BLOCK_SIZE]; // state of the slot once the expert is there
+    float    logits[CUDA_AHEAD_MAX_TOKENS*CUDA_AHEAD_MAX_EXPERT];
+};
+
+static __device__ uint32_t ahead_load(const uint32_t * p) {
+    return __atomic_load_n(p, __ATOMIC_ACQUIRE);
+}
+
+template <int n_load>
+static __device__ __forceinline__ void ahead_copy(char * d, const char * s, const int64_t size, const int64_t i0, const int64_t di) {
+    const int4  * s4 = (const int4 *) s;
+    int4        * d4 = (int4 *) d;
+    const int64_t n  = size/16;
+    int64_t i = i0;
+    for (; i + (n_load - 1)*di < n; i += n_load*di) {
+        int4 a[n_load];
+        for (int k = 0; k < n_load; ++k) {
+            a[k] = s4[i + k*di];
+        }
+        for (int k = 0; k < n_load; ++k) {
+            d4[i + k*di] = a[k];
+        }
+    }
+    for (; i < n; i += di) {
+        d4[i] = s4[i];
+    }
+}
+
+// v of lane (lane ^ mask) of a warp of 32: __shfl_xor goes through the shared memory, which takes much longer
+template <int mask, typename V>
+static __device__ __forceinline__ V ahead_shfl(const V v) {
+    static_assert(sizeof(V) == 4, "32 bits only");
+    uint32_t u;
+    memcpy(&u, &v, 4);
+    if constexpr (mask == 16) {
+        u = __builtin_amdgcn_permlanex16(u, u, 0x76543210, 0xfedcba98, false, false);
+    } else {
+        u = __builtin_amdgcn_update_dpp(u, u, 0x160 + mask, 0xf, 0xf, false); // row_xmask
+    }
+    V res;
+    memcpy(&res, &u, 4);
+    return res;
+}
+
+// the sum of v over the warp
+static __device__ __forceinline__ float ahead_warp_sum(float v) {
+    v += ahead_shfl<16>(v);
+    v += ahead_shfl<8>(v);
+    v += ahead_shfl<4>(v);
+    v += ahead_shfl<2>(v);
+    v += ahead_shfl<1>(v);
+    return v;
+}
+
+// the logits of the router for the mean of the normed streams, then the n_used largest ones of each token
+// each block has some of the experts, the last block to end takes them all and makes the requests
+struct ahead_ask {
+    const float   * x;
+    const float   * norm;
+    const void    * gate;
+    const int32_t * map;
+    uint32_t        layer;
+    int             n_embd;
+    int             n_stream;
+    int             n_tokens;
+    int             n_expert;
+    int             n_used;
+    float           eps;
+};
+
+// n_own: vectors of 4 elements per thread. One token at a time, and arrays with constant indices only (after unrolling): what does not fit in
+// the registers goes to the scratch memory, which makes the kernel several times slower
+template <typename T, int n_own>
+static __device__ __forceinline__ void cache_ask(const ahead_ask & ask, const int block, ahead_box * box, ahead_scratch * tmp) {
+    constexpr int n_warp   = CUDA_CACHE_BLOCK_SIZE/32;
+    constexpr int n_burst  = 8;   // experts
+    constexpr int n_stream = CUDA_AHEAD_MAX_STREAMS;
+    constexpr int n_bin    = 64;
+    constexpr int n_cell   = CUDA_AHEAD_MAX_EXPERT/CUDA_CACHE_BLOCK_SIZE;
+    constexpr int n_max    = 128; // experts taken, more than that are left out
+
+    using T4 = std::conditional_t<std::is_same_v<T, float>, float4, uint2>;
+
+    __shared__ float part[n_warp][n_burst > n_stream ? n_burst : n_stream];
+    __shared__ int   count[n_bin];
+    __shared__ int   limit;
+    __shared__ int   last;
+    __shared__ int   n_sel;
+    __shared__ int   sel[n_max];
+    __shared__ int   rank[n_max];
+    __shared__ int   keep[n_max];
+
+    const int tid      = threadIdx.x;
+    const int warp     = tid/32;
+    const int lane     = tid%32;
+    const int n4       = ask.n_embd/4;
+    const int n_expert = ask.n_expert;
+
+    const int per_block = (n_expert + CUDA_AHEAD_BLOCKS - 1)/CUDA_AHEAD_BLOCKS;
+    const int e0        = min(block*per_block, n_expert);
+    const int e1        = min(e0 + per_block, n_expert);
+
+    for (int t = 0; t < ask.n_tokens && e0 < e1; ++t) {
+        // the loads are never conditional: a branch around each would make the kernel wait for it. The elements past the end count as 0
+        float4 v[n_stream][n_own];
+        float4 m[n_own];
+#pragma unroll
+        for (int c = 0; c < n_stream; ++c) {
+#pragma unroll
+            for (int k = 0; k < n_own; ++k) {
+                v[c][k] = ((const float4 *) ask.x)[(t*ask.n_stream + min(c, ask.n_stream - 1))*(int64_t) n4 + min(tid + k*CUDA_CACHE_BLOCK_SIZE, n4 - 1)];
+            }
+        }
+        // the scale of each stream, as the RMS norm of the model
+#pragma unroll
+        for (int c = 0; c < n_stream; ++c) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int k = 0; k < n_own; ++k) {
+                const float4 f = v[c][k];
+                sum += tid + k*CUDA_CACHE_BLOCK_SIZE < n4 ? f.x*f.x + f.y*f.y + f.z*f.z + f.w*f.w : 0.0f;
+            }
+            sum = ahead_warp_sum(sum);
+            if (lane == 0) {
+                part[warp][c] = sum;
+            }
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < n_own; ++k) {
+            m[k] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        }
+#pragma unroll
+        for (int c = 0; c < n_stream; ++c) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int p = 0; p < n_warp; ++p) {
+                sum += part[p][c];
+            }
+            const float rms = c < ask.n_stream ? 1.0f/sqrtf(sum/ask.n_embd + ask.eps) : 0.0f;
+            float4 w[n_own];
+#pragma unroll
+            for (int k = 0; k < n_own; ++k) {
+                w[k] = make_float4(1.0f, 1.0f, 1.0f, 1.0f);
+            }
+            if (ask.norm != nullptr) {
+#pragma unroll
+                for (int k = 0; k < n_own; ++k) {
+                    w[k] = ((const float4 *) ask.norm)[min(c, ask.n_stream - 1)*n4 + min(tid + k*CUDA_CACHE_BLOCK_SIZE, n4 - 1)];
+                }
+            }
+#pragma unroll
+            for (int k = 0; k < n_own; ++k) {
+                const float scale = tid + k*CUDA_CACHE_BLOCK_SIZE < n4 ? rms : 0.0f;
+                m[k].x += v[c][k].x*w[k].x*scale;
+                m[k].y += v[c][k].y*w[k].y*scale;
+                m[k].z += v[c][k].z*w[k].z*scale;
+                m[k].w += v[c][k].w*w[k].w*scale;
+            }
+        }
+        __syncthreads();
+
+        for (int eb = e0; eb < e1; eb += n_burst) {
+            T4 g[n_burst][n_own];
+#pragma unroll
+            for (int b = 0; b < n_burst; ++b) {
+#pragma unroll
+                for (int k = 0; k < n_own; ++k) {
+                    g[b][k] = ((const T4 *) ask.gate)[min(eb + b, e1 - 1)*(int64_t) n4 + min(tid + k*CUDA_CACHE_BLOCK_SIZE, n4 - 1)];
+                }
+            }
+#pragma unroll
+            for (int b = 0; b < n_burst; ++b) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int k = 0; k < n_own; ++k) {
+                    float4 f;
+                    if constexpr (std::is_same_v<T, float>) {
+                        f = g[b][k];
+                    } else { // BF16
+                        f = make_float4(__uint_as_float(g[b][k].x << 16), __uint_as_float(g[b][k].x & 0xffff0000u),
+                                        __uint_as_float(g[b][k].y << 16), __uint_as_float(g[b][k].y & 0xffff0000u));
+                    }
+                    sum += f.x*m[k].x + f.y*m[k].y + f.z*m[k].z + f.w*m[k].w;
+                }
+                sum = ahead_warp_sum(sum);
+                if (lane == 0) {
+                    part[warp][b] = sum;
+                }
+            }
+            __syncthreads();
+            if (tid < n_burst && eb + tid < e1) {
+                float sum = 0.0f;
+                for (int p = 0; p < n_warp; ++p) {
+                    sum += part[p][tid];
+                }
+                tmp->logits[t*n_expert + eb + tid] = sum;
+            }
+            __syncthreads();
+        }
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __syncthreads();
+
+    if (tid == 0) {
+        last = __atomic_fetch_add(&tmp->n_block, 1u, __ATOMIC_ACQ_REL) == CUDA_AHEAD_BLOCKS - 1;
+        if (last) {
+            __atomic_store_n(&tmp->n_block, 0u, __ATOMIC_RELAXED);
+        }
+        n_sel = 0;
+    }
+    __syncthreads();
+    if (!last) {
+        return;
+    }
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+    // the experts above the n_used largest logits of each token, to the width of a bin: the bins go from the mean to the largest logit
+    int best[n_cell]; // the bin of each expert of the thread, the smallest one of all tokens
+#pragma unroll
+    for (int k = 0; k < n_cell; ++k) {
+        best[k] = n_bin;
+    }
+    for (int t = 0; t < ask.n_tokens; ++t) {
+        float own[n_cell];
+        int   bin[n_cell];
+#pragma unroll
+        for (int k = 0; k < n_cell; ++k) {
+            own[k] = tmp->logits[t*n_expert + min(tid + k*CUDA_CACHE_BLOCK_SIZE, n_expert - 1)];
+        }
+        float top = -INFINITY;
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < n_cell; ++k) {
+            top  = fmaxf(top, own[k]);
+            sum += tid + k*CUDA_CACHE_BLOCK_SIZE < n_expert ? own[k] : 0.0f;
+        }
+        top = fmaxf(top, ahead_shfl<16>(top));
+        top = fmaxf(top, ahead_shfl<8>(top));
+        top = fmaxf(top, ahead_shfl<4>(top));
+        top = fmaxf(top, ahead_shfl<2>(top));
+        top = fmaxf(top, ahead_shfl<1>(top));
+        sum = ahead_warp_sum(sum);
+        if (lane == 0) {
+            part[warp][0] = top;
+            part[warp][1] = sum;
+        }
+        if (tid < n_bin) {
+            count[tid] = 0;
+        }
+        __syncthreads();
+        sum = 0.0f;
+#pragma unroll
+        for (int p = 0; p < n_warp; ++p) {
+            top  = fmaxf(top, part[p][0]);
+            sum += part[p][1];
+        }
+        const float scale = n_bin/fmaxf(top - sum/n_expert, 1e-6f);
+#pragma unroll
+        for (int k = 0; k < n_cell; ++k) {
+            const float b = (top - own[k])*scale;
+            bin[k] = b < n_bin && tid + k*CUDA_CACHE_BLOCK_SIZE < n_expert ? (int) b : n_bin;
+            if (bin[k] < n_bin) {
+                atomicAdd(&count[bin[k]], 1);
+            }
+        }
+        __syncthreads();
+        if (tid == 0) {
+            int b = 0;
+            for (int n = count[0]; n < ask.n_used && b < n_bin - 1; ) {
+                n += count[++b];
+            }
+            limit = b;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int k = 0; k < n_cell; ++k) {
+            best[k] = bin[k] <= limit ? min(best[k], bin[k]) : best[k];
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int k = 0; k < n_cell; ++k) {
+        if (best[k] < n_bin) {
+            const int i = atomicAdd(&n_sel, 1);
+            if (i < n_max) {
+                sel[i]  = tid + k*CUDA_CACHE_BLOCK_SIZE;
+                rank[i] = best[k];
+            }
+        }
+    }
+    __syncthreads();
+
+    // those that are not cached
+    const int n = min(n_sel, n_max);
+    if (tid < n) {
+        keep[tid] = ask.map[sel[tid]] < 0;
+    }
+    if (tid == 0) {
+        while (ahead_load(&tmp->may_ask) == 0) {
+        }
+        __atomic_store_n(&tmp->may_ask, 0u, __ATOMIC_RELAXED);
+    }
+    __syncthreads();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+
+    // the largest logits first
+    const uint32_t head = tmp->head;
+    int n_keep = 0;
+    int place  = 0;
+    for (int k = 0; k < n; ++k) {
+        n_keep += keep[k];
+        place  += tid < n && keep[k] && (rank[k] < rank[tid] || (rank[k] == rank[tid] && k < tid));
+    }
+    if (tid < n && keep[tid] && place < CUDA_AHEAD_MAX) {
+        const uint32_t req = head + place;
+        const int      s   = req % CUDA_AHEAD_SLOTS;
+        // an older request that is still copied to this slot is in front of this one in the queue of the copy engine
+        const uint32_t key = ask.layer << 16 | sel[tid];
+        box->key[s] = key;
+        tmp->key[s] = key;
+        tmp->req[s] = req;
+    }
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    __syncthreads();
+    if (tid == 0) {
+        tmp->first = head;
+        tmp->head  = head + min(n_keep, CUDA_AHEAD_MAX);
+        __atomic_store_n(&box->head, head + min(n_keep, CUDA_AHEAD_MAX), __ATOMIC_RELEASE);
+    }
+}
+
+// the first block finds the source of each expert for all of them: a copy may end while the kernel starts, and two blocks that see another
+// state would each leave a part of the expert to the other
+static __device__ __forceinline__ void cache_take(const int32_t * GGML_CUDA_RESTRICT fills, const cache_fill_banks & banks, const int n,
+        const uint32_t layer, const bool more, const int block, ahead_box * box, ahead_scratch * tmp, const char * slots, const int64_t slot_size) {
+    __shared__ int      from[CUDA_CACHE_BLOCK_SIZE];
+    __shared__ uint32_t want[CUDA_CACHE_BLOCK_SIZE];
+    __shared__ uint32_t keys[CUDA_AHEAD_SLOTS];
+    __shared__ uint32_t reqs[CUDA_AHEAD_SLOTS];
+    __shared__ int      ready;
+    __shared__ int      n_bus;
+
+    const int tid = threadIdx.x;
+    if (block == 0) {
+        const uint32_t first = tmp->first;
+        if (tid < CUDA_AHEAD_SLOTS) {
+            const uint32_t key = tmp->key[tid];
+            const uint32_t req = tmp->req[tid];
+            // the slots of older requests may be written at any time
+            keys[tid] = (int32_t) (req - first) >= 0 ? key : ~0u;
+            reqs[tid] = req;
+        }
+        __syncthreads();
+        if (tid < n) {
+            int           s_from  = -1;
+            uint32_t      s_want  = 0;
+            const int32_t src_row = fills[n + tid];
+            if (src_row >= 0 && layer != CUDA_AHEAD_NO_LAYER) {
+                const uint32_t key = layer << 16 | src_row;
+                for (int s = 0; s < CUDA_AHEAD_SLOTS && s_from < 0; ++s) {
+                    if (keys[s] == key && ahead_load(&box->state[s]) - 2*reqs[s] - 1 <= 1) { // copied now or there
+                        s_from = s;
+                        s_want = 2*reqs[s] + 2;
+                    }
+                }
+            }
+            tmp->from[tid] = s_from;
+            tmp->want[tid] = s_want;
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        __syncthreads();
+        if (tid == 0) {
+            // nobody needs the requests made so far any more
+            __atomic_store_n(&box->first, tmp->head, __ATOMIC_RELAXED);
+            if (layer != CUDA_AHEAD_NO_LAYER) {
+                tmp->n_fill++;
+                __atomic_store_n(&box->n_fill, tmp->n_fill, __ATOMIC_RELEASE);
+            }
+            __atomic_store_n(&tmp->found, 1u, __ATOMIC_RELEASE);
+            if (more) {
+                __atomic_store_n(&tmp->may_ask, 1u, __ATOMIC_RELEASE);
+            }
+        }
+    }
+    // the blocks start in order: the first one runs when another one does
+    if (tid == 0) {
+        while (ahead_load(&tmp->found) == 0) {
+        }
+        n_bus = 0;
+    }
+    __syncthreads();
+    __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    if (tid < n) {
+        const int      s_from = tmp->from[tid];
+        const uint32_t s_want = tmp->want[tid];
+        from[tid] = s_from;
+        want[tid] = s_want;
+        if (fills[n + tid] >= 0 && s_from < 0) {
+            atomicAdd(&n_bus, 1);
+        }
+    }
+    __syncthreads();
+    if (tid == 0 && __atomic_fetch_add(&tmp->n_done, 1u, __ATOMIC_ACQ_REL) == CUDA_AHEAD_FILL_BLOCKS - 1) {
+        // the last block to read them makes room for the next layer
+        tmp->n_done = 0;
+        __atomic_store_n(&tmp->found, 0u, __ATOMIC_RELEASE);
+    }
+
+    const int64_t i0 = (int64_t) block*blockDim.x + tid;
+
+    const bool bus = block < CUDA_CACHE_FILL_BLOCKS && n_bus > 0;
+    if (bus && tid == 0 && block == 0) {
+        __atomic_store_n(&box->hold, 1u, __ATOMIC_RELEASE);
+    }
+
+    // over the bus first: the copies that have started end meanwhile
+    for (int pass = bus ? 0 : 1; pass < 2; ++pass) {
+        if (pass == 1 && bus) {
+            __syncthreads();
+            if (tid == 0 && block == 0) {
+                __atomic_store_n(&box->hold, 0u, __ATOMIC_RELEASE);
+            }
+        }
+        for (int k = 0; k < n; ++k) {
+            const int32_t src_row = fills[n + k];
+            if (src_row < 0 || (from[k] >= 0) != (pass == 1)) {
+                continue;
+            }
+            const char * slot = nullptr;
+            if (pass == 1) {
+                const int s = from[k];
+                if (tid == 0) {
+                    const long long t0 = wall_clock64();
+                    uint32_t state = ahead_load(&box->state[s]);
+                    while (state == want[k] - 1 && wall_clock64() - t0 < CUDA_AHEAD_COPY_TICKS) {
+                        state = ahead_load(&box->state[s]);
+                    }
+                    ready = state == want[k];
+                }
+                __syncthreads();
+                if (ready) {
+                    slot = slots + s*slot_size;
+                }
+                __atomic_thread_fence(__ATOMIC_ACQUIRE);
+                __syncthreads();
+            }
+#pragma unroll
+            for (int b = 0; b < cache_fill_banks::max; ++b) {
+                if (b >= banks.n) {
+                    break;
+                }
+                const int64_t size = banks.row_size[b];
+                char * d = banks.dst[b] + fills[k]*size;
+                ahead_copy<4>(d, slot != nullptr ? slot : banks.host[b] + src_row*size, size, i0, pass == 0 ? CUDA_CACHE_FILL_BLOCKS*CUDA_CACHE_BLOCK_SIZE : CUDA_AHEAD_FILL_BLOCKS*CUDA_CACHE_BLOCK_SIZE);
+                slot = slot != nullptr ? slot + size : nullptr;
+            }
+        }
+    }
+}
+
+// the copies for a layer, then the requests for the next one and the book op of the layer (il < 0: none) in blocks of their own
+template <typename T, int n_own>
+static __global__ void cache_step(const int32_t * fills, const cache_fill_banks banks, const int n, const uint32_t layer, const ahead_ask ask,
+        const cache_state st, const int il, ahead_box * box, ahead_scratch * tmp, const char * slots, const int64_t slot_size) {
+    const int block = blockIdx.x;
+    if (block < CUDA_AHEAD_FILL_BLOCKS) {
+        cache_take(fills, banks, n, layer, n_own > 0, block, box, tmp, slots, slot_size);
+    } else if (block == CUDA_AHEAD_FILL_BLOCKS) {
+        if (il >= 0) {
+            cache_book_run(st, il);
+        }
+    } else if constexpr (n_own > 0) {
+        cache_ask<T, n_own>(ask, block - CUDA_AHEAD_FILL_BLOCKS - 1, box, tmp);
+    }
+}
+
+static inline void host_call_relax();
+
+// the thread of a backend context that has the missing experts copied while a graph runs
+// it takes a CPU while the graphs with such copies follow each other, and sleeps otherwise
+struct ggml_cuda_internal_ahead {
+    // the HSA runtime below HIP: a copy of HIP takes much longer to submit, and its end is not seen without a call
+    decltype(&hsa_amd_pointer_info)      pointer_info  = nullptr;
+    decltype(&hsa_amd_memory_async_copy_on_engine) async_copy = nullptr;
+    decltype(&hsa_amd_memory_copy_engine_status) engine_status = nullptr;
+    decltype(&hsa_signal_create)         signal_create  = nullptr;
+    decltype(&hsa_signal_destroy)        signal_destroy = nullptr;
+    decltype(&hsa_signal_load_scacquire) signal_load    = nullptr;
+    decltype(&hsa_signal_store_relaxed)  signal_store   = nullptr;
+
+    ahead_box     * box       = nullptr;
+    ahead_scratch * tmp       = nullptr;
+    char                * slots     = nullptr;
+    int64_t               slot_size = 0;
+    hsa_agent_t           gpu = {};
+    hsa_agent_t           cpu = {};
+    hsa_signal_t          signals[CUDA_AHEAD_COPIES] = {};
+    int                   n_signals = 0;
+    hsa_amd_sdma_engine_id_t engine = {}; // the runtime uses the first one for its own copies: next to it, the copies here took several times longer
+
+    std::vector<std::pair<const char *, uint32_t>> open; // layers asked for and not filled yet by the graph that is being launched: see layer_of
+    const ggml_tensor * ask = nullptr;                   // the op that the next launch takes along
+    cache_fill_banks    ask_banks = {};
+
+    std::mutex                    mutex;
+    std::condition_variable       cv;
+    std::vector<cache_fill_banks> layers;           // under the mutex
+    std::atomic<uint32_t>         n_fill{0};        // layers with such copies in all the graphs so far
+    std::atomic<bool>             stop{false};
+    std::thread                   thread;
+
+    // false: the experts are then copied when they are needed
+    bool init(int64_t size) {
+        void * lib = dlopen("libhsa-runtime64.so.1", RTLD_NOW | RTLD_NOLOAD);
+        if (lib == nullptr) {
+            return false;
+        }
+        const auto get = [&](auto & fn, const char * name) {
+            fn = (std::decay_t<decltype(fn)>) dlsym(lib, name);
+            return fn != nullptr;
+        };
+        if (!get(pointer_info, "hsa_amd_pointer_info") || !get(async_copy, "hsa_amd_memory_async_copy_on_engine") || !get(engine_status, "hsa_amd_memory_copy_engine_status") || !get(signal_create, "hsa_signal_create") ||
+                !get(signal_destroy, "hsa_signal_destroy") || !get(signal_load, "hsa_signal_load_scacquire") || !get(signal_store, "hsa_signal_store_relaxed")) {
+            return false;
+        }
+        slot_size = size;
+        if (hipHostMalloc((void **) &box, sizeof(*box), hipHostMallocCoherent) != hipSuccess || cudaMalloc(&tmp, sizeof(*tmp)) != cudaSuccess ||
+                cudaMalloc(&slots, slot_size*CUDA_AHEAD_SLOTS) != cudaSuccess || !agent_of(box, cpu) || !agent_of(slots, gpu)) {
+            return false;
+        }
+        uint32_t engines = 0;
+        engine_status(gpu, cpu, &engines);
+        if (engines == 0) {
+            return false;
+        }
+        engine = (hsa_amd_sdma_engine_id_t) (1u << (31 - __builtin_clz(engines)));
+        for (; n_signals < CUDA_AHEAD_COPIES; ++n_signals) {
+            if (signal_create(0, 0, nullptr, &signals[n_signals]) != HSA_STATUS_SUCCESS) {
+                return false;
+            }
+        }
+        memset((void *) box, 0, sizeof(*box));
+        CUDA_CHECK(cudaMemset(tmp, 0, sizeof(*tmp)));
+        CUDA_CHECK(cudaMemset(tmp->key, 0xff, sizeof(tmp->key)));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        thread = std::thread([this] { run(); });
+        return true;
+    }
+
+    bool agent_of(const void * ptr, hsa_agent_t & agent) const {
+        hsa_amd_pointer_info_t info = {};
+        info.size = sizeof(info);
+        if (pointer_info(ptr, &info, nullptr, nullptr, nullptr) != HSA_STATUS_SUCCESS || info.type == HSA_EXT_POINTER_TYPE_UNKNOWN) {
+            return false;
+        }
+        agent = info.agentOwner;
+        return true;
+    }
+
+    // the number of a layer in the requests, by the host address of its experts
+    uint32_t layer_of(const cache_fill_banks & banks) {
+        std::lock_guard<std::mutex> lock(mutex);
+        for (size_t i = 0; i < layers.size(); ++i) {
+            if (memcmp(layers[i].host, banks.host, sizeof(banks.host)) == 0) {
+                return (uint32_t) i;
+            }
+        }
+        layers.push_back(banks);
+        return (uint32_t) layers.size() - 1;
+    }
+
+    // before a graph with n layers that are asked for ahead is launched
+    void begin(int n) {
+        {
+            std::lock_guard<std::mutex> lock(mutex);
+            n_fill += n;
+        }
+        cv.notify_one();
+    }
+
+    void run() {
+        using clock = std::chrono::steady_clock;
+        std::vector<cache_fill_banks> known; // a copy of layers
+        uint32_t next    = 0; // the next request
+        uint32_t n_start = 0; // copies started and ended
+        uint32_t n_end   = 0;
+        uint32_t reqs[CUDA_AHEAD_COPIES] = {};
+        bool     last[CUDA_AHEAD_COPIES] = {}; // the last tensor of its request
+        uint32_t cur   = 0;                    // the request that is being copied, from tensor i_bank on
+        int      i_bank = -1;
+        uint32_t key   = 0;
+        char   * dst   = nullptr;
+
+        const auto busy = [&] { return (int32_t) (n_fill.load() - __atomic_load_n(&box->n_fill, __ATOMIC_ACQUIRE)) > 0; };
+
+        uint32_t seen = 0;
+        while (true) {
+            {
+                std::unique_lock<std::mutex> lock(mutex);
+                cv.wait(lock, [&] { return stop.load() || n_fill.load() != seen; });
+                seen  = n_fill.load();
+                known = layers;
+            }
+            if (stop.load()) {
+                return;
+            }
+            auto t0 = clock::now();
+            for (int64_t i = 1; n_end != n_start || i_bank >= 0 || busy(); ++i) {
+                if (n_end != n_start && signal_load(signals[n_end % CUDA_AHEAD_COPIES]) <= 0) {
+                    const uint32_t req = reqs[n_end % CUDA_AHEAD_COPIES];
+                    if (last[n_end % CUDA_AHEAD_COPIES]) {
+                        __atomic_store_n(&box->state[req % CUDA_AHEAD_SLOTS], 2*req + 2, __ATOMIC_RELEASE);
+                    }
+                    n_end++;
+                    continue;
+                }
+                if (n_start - n_end < CUDA_AHEAD_COPIES && __atomic_load_n(&box->hold, __ATOMIC_ACQUIRE) == 0 &&
+                        (i_bank >= 0 || next != __atomic_load_n(&box->head, __ATOMIC_ACQUIRE))) {
+                    if (i_bank < 0) {
+                        cur = next++;
+                        if ((int32_t) (cur - __atomic_load_n(&box->first, __ATOMIC_ACQUIRE)) < 0) {
+                            continue;
+                        }
+                        const int s = cur % CUDA_AHEAD_SLOTS;
+                        key    = __atomic_load_n(&box->key[s], __ATOMIC_ACQUIRE);
+                        dst    = slots + s*slot_size;
+                        i_bank = 0;
+                        if (key >> 16 >= known.size()) {
+                            std::lock_guard<std::mutex> lock(mutex);
+                            known = layers;
+                        }
+                        __atomic_store_n(&box->state[s], 2*cur + 1, __ATOMIC_RELEASE);
+                    }
+                    const cache_fill_banks & banks = known[key >> 16];
+                    const int     i_sig = n_start % CUDA_AHEAD_COPIES;
+                    const int64_t size  = banks.row_size[i_bank];
+                    signal_store(signals[i_sig], 1);
+                    if (async_copy(dst, gpu, banks.host[i_bank] + (key & 0xffff)*size, cpu, size, 0, nullptr, signals[i_sig], engine, true) != HSA_STATUS_SUCCESS) {
+                        GGML_LOG_ERROR("%s: a copy could not be started\n", __func__);
+                        signal_store(signals[i_sig], 0);
+                        return; // cache_take copies the expert itself after its time limit
+                    }
+                    dst        += size;
+                    reqs[i_sig] = cur;
+                    last[i_sig] = ++i_bank == banks.n;
+                    i_bank      = last[i_sig] ? -1 : i_bank;
+                    n_start++;
+                    continue;
+                }
+                host_call_relax();
+                if (i % 1024 == 0) {
+                    if (n_fill.load() != seen) {
+                        seen = n_fill.load();
+                        t0   = clock::now();
+                    }
+                    if (stop.load() || clock::now() - t0 > std::chrono::milliseconds(CUDA_AHEAD_GRAPH_MS)) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    ~ggml_cuda_internal_ahead() {
+        if (thread.joinable()) {
+            {
+                std::lock_guard<std::mutex> lock(mutex);
+                stop = true;
+            }
+            cv.notify_one();
+            thread.join();
+        }
+        CUDA_CHECK(cudaDeviceSynchronize());
+        for (int i = 0; i < n_signals; ++i) {
+            while (signal_load(signals[i]) > 0) {
+                std::this_thread::yield();
+            }
+            signal_destroy(signals[i]);
+        }
+        if (slots != nullptr) {
+            CUDA_CHECK(cudaFree(slots));
+        }
+        if (tmp != nullptr) {
+            CUDA_CHECK(cudaFree(tmp));
+        }
+        if (box != nullptr) {
+            CUDA_CHECK(cudaFreeHost(box));
+        }
+    }
+};
+
+// args: x F32 [n_embd, n_stream, n_tokens]: the residual, the router [n_embd, n_expert], map I32, and optional weights F32 [n_embd, n_stream] of
+//       the norm of the streams
+// params: layer, experts used per token, eps of the norm
+// the result is not used. The experts are those of the first ggml_internal_cache_fill nodes after the next lookup of that layer in the graph
+static bool ggml_cuda_internal_cache_ahead_supported(const ggml_tensor * op) {
+    const ggml_tensor * x    = op->src[0];
+    const ggml_tensor * gate = op->src[1];
+    const ggml_tensor * map  = op->src[2];
+    const ggml_tensor * norm = op->src[3];
+    const int32_t       il   = op->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    const int32_t       n    = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+
+    return cache_ops_supported() && !cache_uses_side_streams() && x != nullptr && gate != nullptr && map != nullptr &&
+        x->type == GGML_TYPE_F32 && ggml_is_contiguous(x) && x->ne[0] <= CUDA_AHEAD_MAX_EMBD && x->ne[0] % 4 == 0 && x->ne[1] <= CUDA_AHEAD_MAX_STREAMS &&
+        x->ne[2] <= CUDA_AHEAD_MAX_TOKENS && x->ne[3] == 1 &&
+        (gate->type == GGML_TYPE_BF16 || gate->type == GGML_TYPE_F32) && ggml_is_contiguous(gate) && gate->ne[0] == x->ne[0] &&
+        gate->ne[1] <= CUDA_AHEAD_MAX_EXPERT && ggml_nrows(gate) == gate->ne[1] &&
+        map->type == GGML_TYPE_I32 && ggml_is_contiguous(map) && map->ne[0] == gate->ne[1] && il >= 0 && il < map->ne[1] &&
+        n > 0 && n <= CUDA_AHEAD_MAX_USED && n <= gate->ne[1] &&
+        (norm == nullptr || (norm->type == GGML_TYPE_F32 && ggml_is_contiguous(norm) && norm->ne[0] == x->ne[0] && norm->ne[1] == x->ne[1]));
+}
+
+static bool cache_is_op(const ggml_tensor * node, const char * name) {
+    const char * id = node->op == GGML_OP_CUSTOM ? ggml_internal_op_id(node) : nullptr;
+    return id != nullptr && strcmp(id, name) == 0;
+}
+
+// the experts that the op at node i asks for, none if the graph does not copy them as one
+static cache_fill_banks cache_ahead_banks(const ggml_cgraph * cgraph, const int i) {
+    cache_fill_banks banks = {};
+    const ggml_tensor * op = cgraph->nodes[i];
+    int j = i + 1;
+    while (j < cgraph->n_nodes && !(cache_is_op(cgraph->nodes[j], "ggml_internal_cache_assign") && cgraph->nodes[j]->src[1] == op->src[2] &&
+            cgraph->nodes[j]->op_params[GGML_INTERNAL_OP_PARAMS] == op->op_params[GGML_INTERNAL_OP_PARAMS])) {
+        ++j;
+    }
+    for (++j; j < cgraph->n_nodes && banks.n < cache_fill_banks::max; ++j) {
+        const ggml_tensor * node = cgraph->nodes[j];
+        if (ggml_cuda_is_view_or_noop(node)) {
+            continue;
+        }
+        if (!cache_is_fill(node)) {
+            break;
+        }
+        cache_fill_add_bank(banks, node);
+        if (((uintptr_t) banks.host[banks.n - 1] | (uintptr_t) banks.dst[banks.n - 1] | banks.row_size[banks.n - 1]) & 15) {
+            return {};
+        }
+    }
+    return banks;
+}
+
+// the copies of a layer (none of them asked for ahead: CUDA_AHEAD_NO_LAYER), with the book op of the layer and the requests for the next one, if any
+static void cache_step_launch(ggml_backend_cuda_context & ctx, const ggml_tensor * fills, const cache_fill_banks & banks, const uint32_t layer,
+        const ggml_tensor * book) {
+    ggml_cuda_internal_ahead & ahead = *ctx.internal_async->ahead;
+
+    cache_state st = {};
+    int         il = -1;
+    if (book != nullptr) {
+        st = cache_state_init(book, nullptr, book, book->src[2], book->src[3], book->src[4], book->src[5]);
+        il = book->op_params[GGML_INTERNAL_OP_PARAMS + 0];
+    }
+
+    ahead_ask ask = {};
+    const auto run = [&](auto type, auto n_own) {
+        constexpr int n_ask = decltype(n_own)::value > 0 ? CUDA_AHEAD_BLOCKS : 0;
+        const ggml_cuda_kernel_launch_params launch_params(dim3(CUDA_AHEAD_FILL_BLOCKS + 1 + n_ask), dim3(CUDA_CACHE_BLOCK_SIZE), 0, ctx.stream());
+        ggml_cuda_kernel_launch((cache_step<decltype(type), decltype(n_own)::value>), launch_params,
+            (const int32_t *) fills->data, banks, (int) fills->ne[0], layer, ask, st, il, ahead.box, ahead.tmp, (const char *) ahead.slots, ahead.slot_size);
+    };
+
+    const ggml_tensor * op = ahead.ask;
+    if (op == nullptr) {
+        run(uint16_t(0), std::integral_constant<int, 0>{});
+        return;
+    }
+    ahead.ask = nullptr;
+
+    const ggml_tensor * x    = op->src[0];
+    const ggml_tensor * gate = op->src[1];
+    ask.x        = (const float *) x->data;
+    ask.norm     = op->src[3] != nullptr ? (const float *) op->src[3]->data : nullptr;
+    ask.gate     = gate->data;
+    ask.map      = (const int32_t *) op->src[2]->data + op->op_params[GGML_INTERNAL_OP_PARAMS]*op->src[2]->ne[0];
+    ask.layer    = ahead.layer_of(ahead.ask_banks);
+    ask.n_embd   = (int) x->ne[0];
+    ask.n_stream = (int) x->ne[1];
+    ask.n_tokens = (int) x->ne[2];
+    ask.n_expert = (int) gate->ne[1];
+    ask.n_used   = op->op_params[GGML_INTERNAL_OP_PARAMS + 1];
+    memcpy(&ask.eps, &op->op_params[GGML_INTERNAL_OP_PARAMS + 2], sizeof(ask.eps));
+    ahead.open.emplace_back(ahead.ask_banks.host[0], ask.layer);
+
+    const auto run_ask = [&](auto type) {
+        if (x->ne[0] <= 3*4*CUDA_CACHE_BLOCK_SIZE) {
+            run(type, std::integral_constant<int, 3>{});
+        } else {
+            run(type, std::integral_constant<int, 4>{});
+        }
+    };
+    if (gate->type == GGML_TYPE_F32) {
+        run_ask(float(0));
+    } else {
+        run_ask(uint16_t(0));
+    }
+}
+#endif // GGML_USE_HIP
 
 // true if the node takes the result of an open copy, also through views
 // a copy that takes it only passes the list on
@@ -1064,6 +1935,12 @@ static bool host_reads_call(const ggml_cuda_internal_async & as, const ggml_tens
 }
 #endif // !defined(GGML_USE_MUSA)
 
+#ifndef GGML_CUDA_INTERNAL_CACHE_AHEAD
+struct ggml_cuda_internal_ahead {};
+#endif
+
+ggml_cuda_internal_async::ggml_cuda_internal_async() = default;
+
 ggml_cuda_internal_async::~ggml_cuda_internal_async() {
     if (event != nullptr) {
         CUDA_CHECK(cudaEventDestroy(event));
@@ -1150,6 +2027,17 @@ void ggml_cuda_internal_async_join(ggml_backend_cuda_context & ctx, const ggml_t
 // copies in a row with the same list, each takes the result of the one before: returns the number of nodes to skip
 int ggml_cuda_internal_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i) {
 #ifdef GGML_CUDA_INTERNAL_CACHE_OPS
+#ifdef GGML_CUDA_INTERNAL_CACHE_AHEAD
+    if (ctx.internal_async->ahead && cache_is_op(cgraph->nodes[i], "ggml_internal_cache_ahead")) {
+        const cache_fill_banks banks = cache_ahead_banks(cgraph, i);
+        if (banks.n > 1) {
+            // the next copies take it along: x is still there, the layer adds its output to it
+            ctx.internal_async->ahead->ask       = cgraph->nodes[i];
+            ctx.internal_async->ahead->ask_banks = banks;
+        }
+        return 0; // the node itself does nothing
+    }
+#endif // GGML_CUDA_INTERNAL_CACHE_AHEAD
     if (cache_uses_side_streams() || !cache_is_fill(cgraph->nodes[i])) {
         return 0;
     }
@@ -1171,12 +2059,82 @@ int ggml_cuda_internal_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgra
     if (last == i) {
         return 0;
     }
+#ifdef GGML_CUDA_INTERNAL_CACHE_AHEAD
+    if (ggml_cuda_internal_ahead * ahead = ctx.internal_async->ahead.get()) {
+        const auto open  = std::find_if(ahead->open.begin(), ahead->open.end(), [&](const auto & o) { return o.first == banks.host[0]; });
+        const bool asked = open != ahead->open.end();
+        if (asked || ahead->ask != nullptr) {
+            const uint32_t layer = asked ? open->second : CUDA_AHEAD_NO_LAYER;
+            if (asked) {
+                ahead->open.erase(open);
+            }
+            const ggml_tensor * book = nullptr;
+            for (int j = last + 1; j < cgraph->n_nodes; ++j) {
+                if (cache_is_op(cgraph->nodes[j], "ggml_internal_cache_book") && (cgraph->nodes[j]->flags & GGML_TENSOR_FLAG_COMPUTE)) {
+                    book = cgraph->nodes[j];
+                    last = j;
+                }
+                if (!ggml_cuda_is_view_or_noop(cgraph->nodes[j])) {
+                    break;
+                }
+            }
+            cache_step_launch(ctx, cgraph->nodes[i], banks, layer, book);
+            return last - i;
+        }
+    }
+#endif // GGML_CUDA_INTERNAL_CACHE_AHEAD
     cache_fill_launch(banks, cgraph->nodes[i], ctx.stream());
     return last - i;
 #else
     GGML_UNUSED_VARS(ctx, cgraph, i);
     return 0;
 #endif
+}
+
+void ggml_cuda_internal_ahead_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph) {
+#ifdef GGML_CUDA_INTERNAL_CACHE_AHEAD
+    ggml_cuda_internal_async & as = *ctx.internal_async;
+    if (as.ahead_off) {
+        return;
+    }
+
+    int     n_ahead   = 0;
+    int64_t slot_size = 0;
+    for (int i = 0; i < cgraph->n_nodes; ++i) {
+        if (!cache_is_op(cgraph->nodes[i], "ggml_internal_cache_ahead")) {
+            continue;
+        }
+        const cache_fill_banks banks = cache_ahead_banks(cgraph, i);
+        if (banks.n > 1) {
+            n_ahead++;
+            int64_t size = 0;
+            for (int b = 0; b < banks.n; ++b) {
+                size += banks.row_size[b];
+            }
+            slot_size = std::max(slot_size, size);
+        }
+    }
+    if (n_ahead == 0) {
+        return;
+    }
+
+    if (as.ahead == nullptr) {
+        as.ahead = std::make_unique<ggml_cuda_internal_ahead>();
+        if (!as.ahead->init(GGML_PAD(slot_size, 256))) {
+            (void) cudaGetLastError();
+            GGML_LOG_WARN("%s: the experts of the next layer cannot be copied ahead on this device\n", __func__);
+            as.ahead.reset();
+            as.ahead_off = true;
+            return;
+        }
+    }
+    GGML_ASSERT(slot_size <= as.ahead->slot_size);
+    as.ahead->open.clear();
+    as.ahead->ask = nullptr;
+    as.ahead->begin(n_ahead);
+#else
+    GGML_UNUSED_VARS(ctx, cgraph);
+#endif // GGML_CUDA_INTERNAL_CACHE_AHEAD
 }
 
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx) {
@@ -1209,6 +2167,13 @@ static bool ggml_cuda_internal_top_k_rows_supported(const ggml_tensor * op) {
         (op->type == GGML_TYPE_I32 || op->type == GGML_TYPE_F16 || op->type == GGML_TYPE_F32);
 }
 
+#ifdef GGML_CUDA_INTERNAL_CACHE_AHEAD
+// the work is in ggml_cuda_internal_try_fuse, which has the graph
+static void ggml_cuda_internal_cache_ahead_noop(ggml_backend_cuda_context & ctx, ggml_tensor * dst) {
+    GGML_UNUSED_VARS(ctx, dst);
+}
+#endif // GGML_CUDA_INTERNAL_CACHE_AHEAD
+
 struct ggml_cuda_internal_op {
     const char * id;
     bool (*supported)(const ggml_tensor * op);
@@ -1222,6 +2187,9 @@ static const ggml_cuda_internal_op ggml_cuda_internal_ops[] = {
     { "ggml_internal_cache_assign", ggml_cuda_internal_cache_assign_supported, ggml_cuda_internal_cache_assign },
     { "ggml_internal_cache_book",   ggml_cuda_internal_cache_book_supported,   ggml_cuda_internal_cache_book   },
     { "ggml_internal_cache_fill",   ggml_cuda_internal_cache_fill_supported,   ggml_cuda_internal_cache_fill   },
+#ifdef GGML_CUDA_INTERNAL_CACHE_AHEAD
+    { "ggml_internal_cache_ahead",  ggml_cuda_internal_cache_ahead_supported,  ggml_cuda_internal_cache_ahead_noop },
+#endif
     { "ggml_internal_host_call",    ggml_cuda_internal_host_call_supported,    ggml_cuda_internal_host_call    },
     { "ggml_internal_host_add",     ggml_cuda_internal_host_add_supported,     ggml_cuda_internal_host_add     },
 #endif

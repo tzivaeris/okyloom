@@ -102,3 +102,18 @@ llama.cpp is MIT; its LICENSE stays. Our changes are MIT too.
   after it were slow. Prompts of up to 1024 tokens leave them alone now (`LLAMA_MOE_CACHE_BORROW_KEEP`): Mistral 5 Nano reads the turns of
   a chat 15% faster and writes 6% faster, Qwen3.8-Flash-Next writes 4% faster.
 - Measure turns of a chat (20 to 2,000 new tokens, 120 written) beside long prompts and long replies.
+
+## Experts of the next layer, ahead of time (2026-12-24)
+
+The router of a layer, given the residual of the layer before (the mean of its normed streams), names two thirds of the experts that will be missing.
+They are copied while the device computes: Qwen3.8-Flash-Next with its MTP drafter writes 8 to 10% faster (a step 47 to 43 ms), without it 3%, and the
+text and its probabilities are the same to the last bit. `LLAMA_MOE_CACHE_AHEAD=0` turns it off.
+
+- The copies must run on the copy engine (SDMA). A kernel that reads host memory next to the graph slows the graph down by a fifth, SDMA by a twentieth.
+- The card has two such engines and the runtime uses the first one: copies there took several times longer, some a millisecond.
+- A second stream may share the hardware queue of the first: a kernel that waits there stops the graph. Streams with a CU mask have their own.
+- The estimate took 150 us as a kernel of its own, most of it registers that did not fit (look at `.vgpr_spill_count`) and loads that were waited for one
+  by one. It now runs in the kernel that copies what is still missing, where the device waits for the bus anyway, with the bookkeeping of the cache.
+- One block must decide for all where an expert comes from: a copy may end while the kernel starts. Compare the copied bytes with the host's when this changes.
+- Not worth it: longer drafts (7 for 5), more copies at a time, copies that do not give way to the ones the layer waits for.
+- 58% of the misses can be caught with this estimate, 42% are: the rest comes too late.

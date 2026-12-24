@@ -3277,6 +3277,27 @@ llama_moe_cache_lookup llama_moe_cache::build_lookup(const llm_graph_context & g
     return { il, ggml_reshape_2d(ctx0, slots, selected_experts->ne[0], selected_experts->ne[1]), cpu_ids };
 }
 
+void llama_moe_cache::build_ahead(const llm_graph_context & g, int32_t il, ggml_tensor * x, ggml_tensor * norm, ggml_tensor * gate_inp, float eps) const {
+    static const char * env_ahead = getenv("LLAMA_MOE_CACHE_AHEAD");
+    const int32_t ig = il > 0 && il < (int32_t) pimpl->layers.size() ? pimpl->layers[il].ig : -1;
+    if (ig < 0 || pimpl->layers[il - 1].ig < 0 || (env_ahead != nullptr && atoi(env_ahead) == 0) || !pimpl->lookup_in_graph(g, ig) ||
+            pimpl->backend(il) != pimpl->backend(il - 1) || gate_inp == nullptr || !g.loras->empty()) {
+        return;
+    }
+    ggml_tensor * args[] = { x, gate_inp, pimpl->groups[ig].dev.map, norm };
+    ggml_tensor * ahead  = ggml_custom_4d(g.ctx0, GGML_TYPE_I32, 1, 1, 1, 1, args, norm != nullptr ? 4 : 3, nullptr, 1,
+            const_cast<char *>("ggml_internal_cache_ahead"));
+    ahead->op_params[GGML_INTERNAL_OP_PARAMS + 0] = pimpl->layers[il].phys_il >= 0 ? pimpl->layers[il].phys_il : il;
+    ahead->op_params[GGML_INTERNAL_OP_PARAMS + 1] = (int32_t) pimpl->n_expert_used;
+    memcpy(&ahead->op_params[GGML_INTERNAL_OP_PARAMS + 2], &eps, sizeof(eps));
+    if (!ggml_backend_supports_op(pimpl->backend(il), ahead)) {
+        return;
+    }
+    ggml_backend_sched_set_tensor_backend(g.sched, ahead, pimpl->backend(il));
+    g.cb(ahead, "ffn_moe_ahead", il);
+    ggml_build_forward_expand(g.gf, ahead);
+}
+
 ggml_tensor * llama_moe_cache::build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
         ggml_tensor * cur, ggml_tensor * selected_experts, llama_moe_cache_build_experts_t build, void * user_data) const {
     GGML_ASSERT(lookup.slots != nullptr);

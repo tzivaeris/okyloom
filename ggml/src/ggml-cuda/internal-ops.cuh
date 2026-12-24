@@ -12,6 +12,8 @@ bool ggml_cuda_internal_op_supported(const ggml_tensor * op);
 // false if the node is not an internal op of this backend
 bool ggml_cuda_op_internal(ggml_backend_cuda_context & ctx, ggml_tensor * dst);
 
+struct ggml_cuda_internal_ahead;
+
 // internal ops that run on side streams next to the nodes after them, per backend context
 struct ggml_cuda_internal_async {
     cudaStream_t streams[5] = {};
@@ -34,6 +36,11 @@ struct ggml_cuda_internal_async {
     std::atomic<host_request *>                     pending{nullptr};
     std::vector<std::pair<host_request *, int64_t>> waits;    // of calls: n_served of the request after the call, -1 if the call is captured
 
+    // the copies of the experts of the next layer (see ggml_internal_cache_ahead)
+    std::unique_ptr<ggml_cuda_internal_ahead> ahead;
+    bool ahead_off = false;
+
+    ggml_cuda_internal_async();
     ~ggml_cuda_internal_async();
 };
 
@@ -48,6 +55,9 @@ bool ggml_cuda_internal_async_reads(const ggml_backend_cuda_context & ctx, const
 
 // before the backend waits for its stream: call the functions of the host calls of the stream, until it is idle
 void ggml_cuda_internal_async_serve(ggml_backend_cuda_context & ctx);
+
+// before a graph is launched: start the copies next to it, if it has ggml_internal_cache_ahead nodes
+void ggml_cuda_internal_ahead_begin(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph);
 
 // fuse the internal ops starting at node i and return the number of nodes to skip
 int ggml_cuda_internal_try_fuse(ggml_backend_cuda_context & ctx, const ggml_cgraph * cgraph, int i);

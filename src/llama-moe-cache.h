@@ -78,6 +78,11 @@ public:
     //    returns no slots if the layer does not read its experts from the cache for this ubatch
     llama_moe_cache_lookup build_lookup(const llm_graph_context & g, const llama_moe_cache_layer & layer, ggml_tensor * selected_experts) const;
 
+    // before the FFN of the layer before: the device estimates the experts of layer il from the residual x, and copies those that are not
+    // cached while it computes. x is [n_embd, n_stream, n_tokens], norm are the weights of its norm for layer il
+    // LLAMA_MOE_CACHE_AHEAD=0 disables it
+    void build_ahead(const llm_graph_context & g, int32_t il, ggml_tensor * x, ggml_tensor * norm, ggml_tensor * gate_inp, float eps) const;
+
     // 2. the experts of a layer with slots, from the cache and from the host experts: [n_embd, n_expert_used, n_tokens]
     // calls build synchronously; does not retain user_data
     ggml_tensor * build_experts(const llm_graph_context & g, const llama_moe_cache_lookup & lookup,
