@@ -79,6 +79,19 @@ Okyloom writes each. Every edited file was run against its tests, and all passed
 - Reading long prompts is about even, from 6% slower to 11% faster.
 - Not yet compared with llama.cpp on Vulkan or with Lemonade.
 
+In the work of a coding agent, 24 tasks with hidden tests, twice each, Qwen4 35B-A3B from the same file with 128K of context and the
+same settings, 24 December 2026:
+
+| | Ollama 0.40.21 | Okyloom |
+|---|---|---|
+| Time for the 48 runs | 139 min | 105 min |
+| Writing, over all replies (tok/s) | 71 | 108 |
+| Reading new text, over all prompts (tok/s) | 1440 | 1500 |
+| Tasks solved | 33 of 48 | 34 of 48 |
+
+The model writes something else in each run, so the solved tasks say that both work equally well, not that one is better. Ollama ran with
+HIP graphs off, which avoids crashes of ROCm on this machine and costs it some speed.
+
 Larger than the card, with 64 GB of RAM, in tokens a second:
 
 | Model | Writing a new program | Editing a file | Reading a 32K prompt |
