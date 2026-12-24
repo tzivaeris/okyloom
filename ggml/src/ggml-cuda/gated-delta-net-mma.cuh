@@ -1,6 +1,6 @@
 #pragma once
 
-#include "common.cuh"
+#include "common-context.cuh"
 
 #include <cstdint>
 
@@ -39,4 +39,4 @@ struct ggml_cuda_gdn_mma_args {
 template <typename T>
 bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args<T> & args);
 template <typename T>
-bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & args, cudaStream_t stream);
+bool ggml_cuda_gdn_mma_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_mma_args<T> & args, cudaStream_t stream);

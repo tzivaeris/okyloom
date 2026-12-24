@@ -52,7 +52,7 @@ llama.cpp is MIT; its LICENSE stays. Our changes are MIT too.
 
 - The experts of the next split are uploaded on a second stream (`ggml_backend_sched_upload_ahead`), into two slots kept for the whole graph.
   Flash-Next reads 32K tokens at 1680 instead of 1350 tok/s, Mistral 5 Nano at 1960 instead of 1600; the text at temperature 0 is the same.
-  `LLAMA_EXPERTS_AHEAD=0` turns it off. `GGML_SCHED_AHEAD_SPLITS=2` starts two splits early: no faster, and one more slot.
+  `LLAMA_EXPERTS_AHEAD=0` turns it off. `GGML_SCHED_AHEAD_SPLITS` says how many splits early (3, see "Reading long prompts").
 - A whole tensor in one copy beats sparing the experts already on the card: those left 40,000 small copies a pass.
 - The slots take room from the cache: prompts under 1,400 tokens read 2 to 5% slower. Smaller slots (half a tensor at a time) may win that back.
 - Not done when the experts are read from the model file (`-lm mmap` with direct I/O).
@@ -120,3 +120,29 @@ text and its probabilities are the same to the last bit. `LLAMA_MOE_CACHE_AHEAD=
 - 46% of the misses are there in time. The rest is not named or comes too late; asking two layers ahead does not help (simulated from recorded states).
 - Next: fewer kernels a layer (gate, up and GLU of the shared expert; logits, top-k and weights of the router; the sums at the end), about 1% for
   every two. The output matrix of the drafter takes a third of its time: its first 96K rows cover code and English, but only a third of Greek.
+
+## Reading long prompts (2026-12-24)
+
+Qwen3.8-Flash-Next reads 28K tokens at 2050 instead of 1715 tok/s with its drafter and at 2140 instead of 1690 without. Qwen4 reads 8 to 11% faster,
+Mistral 5 Nano up to 5%, Qwen3.6 about 3%, Inkling 2 Mini the same. Prompts under 1,000 tokens are as before.
+
+- **Sorting the tokens by expert** took 2.3 ms per product: each expert read the ids of all tokens. A counting sort (three small kernels) takes about 0.3.
+- **The last tile of an expert** is mostly empty (a third of all columns here). The product now computes a quarter, half or three quarters of a tile.
+  The width is chosen once per tile: a check in the innermost loop made it 60% slower.
+- **Gate, up and GLU in one kernel** on AMD too, also for IQ2_XXS, IQ2_XS and IQ3_XXS. Not yet used where the experts are uploaded: gate and up are in
+  different splits there. Worth about 1%.
+- **The linear attention** takes four tokens at a time: 0.6 s instead of 1.8 for 28K tokens. The matrix-unit version of llama.cpp gives almost nothing on this
+  card. It rounds differently, so the text can change as it does with another `--ubatch-size` (same size of difference).
+- **Uploads three splits ahead**: with faster kernels the card waited for up and down. +9 to 12%.
+- Everything else gives the same text bit for bit. `test-backend-ops`: all supported cases pass.
+
+Tried without gain: other tile and occupancy settings, F16 for the library products, two and eight columns per wave in the linear attention.
+
+Next, by what is left of 13 s of kernels for 28K tokens:
+
+- **Attention**, 1.9 s: past 8K tokens each token gathers its own 2,000 rows of K and V, three times (4 of 12 query heads at a time). Row lists shared
+  by 8 tokens work after enabling the indirection of the MMA kernel, but gain 1% only. A kernel for 12 heads and 8 tokens at once could gain about 6%.
+- The concat before the convolution of the linear attention can be left out for large batches as it is for small ones: about 2%.
+- A `10240x4` product takes 34 ms in the library: about 1%.
+- **Prompts of 100 to 1,000 tokens**, the turns of an agent, wait for the uploads of the experts they use: 0.5 to 1.4 s.
+- Inkling 2 Mini reads at 720 tok/s only: not profiled yet.

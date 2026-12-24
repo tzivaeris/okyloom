@@ -591,7 +591,7 @@ static void ggml_cuda_op_gated_delta_net_t(
     if (!src_pend) {
         ggml_cuda_gdn_mma_args<T> args = ggml_cuda_gdn_mma_args_from_tensor<T>(dst);
         args.state_out = state_d;
-        if (ggml_cuda_gdn_mma_launch(ctx.device, args, stream)) {
+        if (ggml_cuda_gdn_mma_launch(ctx, args, stream)) {
             return;
         }
     } else if (!rep.keep && rep.st[0] == nullptr) {
@@ -604,7 +604,7 @@ static void ggml_cuda_op_gated_delta_net_t(
             gdn_replay_args rep_only = rep;
             rep_only.keep = true;
             GDN_LAUNCH_N(false, false, true, 0, rep_only);
-            ggml_cuda_gdn_mma_launch(ctx.device, args, stream);
+            ggml_cuda_gdn_mma_launch(ctx, args, stream);
             return;
         }
     }

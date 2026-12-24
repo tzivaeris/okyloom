@@ -417,6 +417,216 @@ static __global__ __launch_bounds__(256, BLOCKS) void gdn_single(ggml_cuda_gdn_m
 #endif // defined(AMPERE_MMA_AVAILABLE) || (defined(AMD_WMMA_AVAILABLE) && defined(RDNA3)) || defined(AMD_MFMA_AVAILABLE)
 }
 
+// Four tokens at a time without matrix instructions, for cards where gdn_single waits on its barriers.
+// With S the state before the chunk, e_i the decay of token i, D_i = e_1 ... e_i and E_ij = e_j+1 ... e_i:
+//   delta_i = beta_i * (v_i - D_i * (S^T k_i) - sum_j<i E_ij * (k_i k_j) * delta_j)
+//   out_i   = D_i * (S^T q_i) + sum_j<=i E_ij * (q_i k_j) * delta_j
+//   S      <- D_4 * S + sum_j E_4j * k_j * delta_j
+// The columns of a head share all but S, v and delta, so the coefficients are computed once per head and chunk.
+constexpr int CHUNK = 4;
+
+struct gdn_coefs {
+    float decay[4]; // D_i
+    float beta[4];
+    float last[4];  // E_4j
+    float kk[6];    // E_ij * (k_i k_j) for (i, j) = 10 20 21 30 31 32
+    float qk[10];   // E_ij * (q_i k_j) for (i, j) = 00 10 11 20 21 22 30 31 32 33
+};
+static_assert(sizeof(gdn_coefs) == 28 * sizeof(float), "gdn_coefs is loaded as a whole");
+
+static __global__ __launch_bounds__(32, 1) void gdn_chunk_coefs(ggml_cuda_gdn_mma_args<float> a, gdn_coefs * coefs) {
+    const int     lane  = threadIdx.x;
+    const int     hk    = blockIdx.x;
+    const int64_t t0    = (int64_t) blockIdx.y * CHUNK;
+    const int     seq   = blockIdx.z;
+    const int     valid = min((int64_t) CHUNK, a.n_tokens - t0);
+
+    float4 q[CHUNK];
+    float4 k[CHUNK];
+#pragma unroll
+    for (int i = 0; i < CHUNK; ++i) {
+        const int64_t off = (seq / a.rq3) * a.sq3 + (t0 + min(i, valid - 1)) * a.sq2 + hk * a.sq1 + 4 * lane;
+        q[i] = *(const float4 *) (a.q + off);
+        k[i] = *(const float4 *) (a.k + off);
+    }
+
+    const auto dot = [](const float4 & x, const float4 & y) {
+        return warp_reduce_sum<32>(x.x * y.x + x.y * y.y + x.z * y.z + x.w * y.w);
+    };
+    float kk[6];
+    float qk[10];
+#pragma unroll
+    for (int i = 0, n = 0, m = 0; i < CHUNK; ++i) {
+#pragma unroll
+        for (int j = 0; j <= i; ++j) {
+            const bool used = i < valid;
+            qk[m++] = used ? dot(q[i], k[j]) : 0.0f;
+            if (j < i) {
+                kk[n++] = used ? dot(k[i], k[j]) : 0.0f;
+            }
+        }
+    }
+
+    for (int h = hk; h < a.H; h += a.H_k) {
+        float e[CHUNK];
+        gdn_coefs c;
+#pragma unroll
+        for (int i = 0; i < CHUNK; ++i) {
+            const int64_t off = seq * a.sb3 + (t0 + min(i, valid - 1)) * a.sb2 + h * a.sb1;
+            e[i]      = i < valid ? expf(a.g[off]) : 1.0f;
+            c.beta[i] = i < valid ? a.beta[off]    : 0.0f;
+        }
+#pragma unroll
+        for (int i = 0, n = 0, m = 0; i < CHUNK; ++i) {
+            c.decay[i] = i == 0 ? e[0] : c.decay[i - 1] * e[i];
+#pragma unroll
+            for (int j = 0; j <= i; ++j) {
+                float E = 1.0f;
+#pragma unroll
+                for (int l = j + 1; l <= i; ++l) {
+                    E *= e[l];
+                }
+                c.qk[m] = E * qk[m];
+                m++;
+                if (j < i) {
+                    c.kk[n] = E * kk[n];
+                    n++;
+                }
+                if (i == CHUNK - 1) {
+                    c.last[j] = E;
+                }
+            }
+        }
+        if (lane < int(sizeof(gdn_coefs) / sizeof(float4))) {
+            ((float4 *) &coefs[(seq * a.H + h) * ((a.n_tokens + CHUNK - 1) / CHUNK) + blockIdx.y])[lane] = ((const float4 *) &c)[lane];
+        }
+    }
+}
+
+// a wave holds COLS columns of the state, a lane 4 * ROWS4 rows of one of them
+template <int COLS>
+static __global__ __launch_bounds__(128, 1) void gdn_chunk(ggml_cuda_gdn_mma_args<float> a, const gdn_coefs * coefs) {
+    constexpr int lanes = 32 / COLS; // lanes per column
+    constexpr int ROWS4 = D / 4 / lanes;
+
+    const int     lane     = threadIdx.x % lanes;
+    const int     col      = (blockIdx.y * blockDim.y + threadIdx.y) * COLS + threadIdx.x / lanes;
+    const int     h        = blockIdx.x % a.H;
+    const int     seq      = blockIdx.x / a.H;
+    const int64_t n_chunks = (a.n_tokens + CHUNK - 1) / CHUNK;
+    const int64_t soff     = (((int64_t) seq * a.H + h) * D + col) * D;
+
+    const float * q     = a.q + (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+    const float * k     = a.k + (seq / a.rq3) * a.sq3 + (h % a.H_k) * a.sq1;
+    const float * v     = a.v + seq * a.sv3 + h * a.sv1 + col;
+    float       * out   = a.dst + ((int64_t) seq * a.n_tokens * a.H + h) * D + col;
+    coefs += ((int64_t) seq * a.H + h) * n_chunks;
+
+    float4 S[ROWS4];
+#pragma unroll
+    for (int r = 0; r < ROWS4; ++r) {
+        S[r] = ((const float4 *) (a.state + soff))[r * lanes + lane];
+    }
+
+    for (int64_t ic = 0; ic < n_chunks; ++ic) {
+        const int64_t t0    = ic * CHUNK;
+        const int     valid = min((int64_t) CHUNK, a.n_tokens - t0);
+
+        // all loads first, then the products
+        gdn_coefs c;
+#pragma unroll
+        for (int i = 0; i < int(sizeof(gdn_coefs) / sizeof(float4)); ++i) {
+            ((float4 *) &c)[i] = ((const float4 *) &coefs[ic])[i];
+        }
+        float4 kt[CHUNK][ROWS4];
+        float4 qt[CHUNK][ROWS4];
+        float  vt[CHUNK];
+#pragma unroll
+        for (int i = 0; i < CHUNK; ++i) {
+            const int64_t t = t0 + min(i, valid - 1);
+            vt[i] = v[t * a.sv2];
+#pragma unroll
+            for (int r = 0; r < ROWS4; ++r) {
+                kt[i][r] = ((const float4 *) (k + t * a.sq2))[r * lanes + lane];
+                qt[i][r] = ((const float4 *) (q + t * a.sq2))[r * lanes + lane];
+            }
+        }
+
+        float sk[CHUNK] = {};
+        float sq[CHUNK] = {};
+#pragma unroll
+        for (int r = 0; r < ROWS4; ++r) {
+#pragma unroll
+            for (int i = 0; i < CHUNK; ++i) {
+                sk[i] = fmaf(S[r].x, kt[i][r].x, sk[i]);
+                sq[i] = fmaf(S[r].x, qt[i][r].x, sq[i]);
+            }
+#pragma unroll
+            for (int i = 0; i < CHUNK; ++i) {
+                sk[i] = fmaf(S[r].y, kt[i][r].y, sk[i]);
+                sq[i] = fmaf(S[r].y, qt[i][r].y, sq[i]);
+            }
+#pragma unroll
+            for (int i = 0; i < CHUNK; ++i) {
+                sk[i] = fmaf(S[r].z, kt[i][r].z, sk[i]);
+                sq[i] = fmaf(S[r].z, qt[i][r].z, sq[i]);
+            }
+#pragma unroll
+            for (int i = 0; i < CHUNK; ++i) {
+                sk[i] = fmaf(S[r].w, kt[i][r].w, sk[i]);
+                sq[i] = fmaf(S[r].w, qt[i][r].w, sq[i]);
+            }
+        }
+
+        float delta[CHUNK];
+#pragma unroll
+        for (int i = 0, n = 0, m = 0; i < CHUNK; ++i) {
+            float x = c.decay[i] * warp_reduce_sum<lanes>(sk[i]);
+#pragma unroll
+            for (int j = 0; j < i; ++j) {
+                x = fmaf(c.kk[n++], delta[j], x);
+            }
+            delta[i] = c.beta[i] * (vt[i] - x);
+
+            float y = c.decay[i] * warp_reduce_sum<lanes>(sq[i]);
+#pragma unroll
+            for (int j = 0; j <= i; ++j) {
+                y = fmaf(c.qk[m++], delta[j], y);
+            }
+            if (lane == 0 && i < valid) {
+                out[(t0 + i) * a.H * D] = y * a.scale;
+            }
+        }
+
+#pragma unroll
+        for (int i = 0; i < CHUNK - 1; ++i) {
+            delta[i] *= c.last[i];
+        }
+#pragma unroll
+        for (int r = 0; r < ROWS4; ++r) {
+            S[r].x *= c.decay[CHUNK - 1];
+            S[r].y *= c.decay[CHUNK - 1];
+            S[r].z *= c.decay[CHUNK - 1];
+            S[r].w *= c.decay[CHUNK - 1];
+        }
+#pragma unroll
+        for (int i = 0; i < CHUNK; ++i) {
+#pragma unroll
+            for (int r = 0; r < ROWS4; ++r) {
+                S[r].x = fmaf(kt[i][r].x, delta[i], S[r].x);
+                S[r].y = fmaf(kt[i][r].y, delta[i], S[r].y);
+                S[r].z = fmaf(kt[i][r].z, delta[i], S[r].z);
+                S[r].w = fmaf(kt[i][r].w, delta[i], S[r].w);
+            }
+        }
+    }
+
+#pragma unroll
+    for (int r = 0; r < ROWS4; ++r) {
+        ((float4 *) (a.state_out + soff))[r * lanes + lane] = S[r];
+    }
+}
+
 template <typename T, int C, int V, int BLOCKS = 1>
 static bool init(int device) {
     static std::once_flag once[GGML_CUDA_MAX_DEVICES];
@@ -438,6 +648,7 @@ static bool init(int device) {
 
 enum class gdn_path {
     ar,
+    chunk4,
     slice32_one_block,
     slice32_two_blocks,
     slice64,
@@ -453,6 +664,12 @@ static gdn_path select_gdn_mma_path(int device, const ggml_cuda_gdn_mma_args<T> 
     }
     const auto & info = ggml_cuda_info().devices[device];
 #ifdef GGML_USE_HIP
+    if (GGML_CUDA_CC_IS_RDNA3_0(info.cc)) {
+        const auto aligned = [](const void * p) { return (uintptr_t) p % sizeof(float4) == 0; };
+        const bool ok = std::is_same_v<T, float> && a.n_tokens >= 64 && aligned(a.q) && aligned(a.k) && aligned(a.state) && aligned(a.state_out) &&
+            a.sq1 % 4 == 0 && a.sq2 % 4 == 0 && a.sq3 % 4 == 0 && a.n_tokens / CHUNK < 65535;
+        return ok ? gdn_path::chunk4 : gdn_path::ar;
+    }
     if (GGML_CUDA_CC_IS_RDNA3_5(info.cc)) {
         if (a.n_tokens < 2048) {
             return gdn_path::ar;
@@ -502,7 +719,8 @@ bool ggml_cuda_gdn_mma_supported(int device, const ggml_cuda_gdn_mma_args<T> & a
 }
 
 template <typename T>
-bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, cudaStream_t stream) {
+bool ggml_cuda_gdn_mma_launch(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_mma_args<T> & a, cudaStream_t stream) {
+    const int device = ctx.device;
     if (!a.state_out) {
         return false;
     }
@@ -511,6 +729,17 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, c
         return false;
     }
 #ifdef GGML_USE_HIP
+    if constexpr (std::is_same_v<T, float>) {
+        if (path == gdn_path::chunk4) {
+            constexpr int COLS = 4;
+            const int64_t n_chunks = (a.n_tokens + CHUNK - 1) / CHUNK;
+            ggml_cuda_pool_alloc<gdn_coefs> coefs(ctx.pool(), a.H * a.n_seqs * n_chunks);
+            gdn_chunk_coefs<<<dim3(a.H_k, n_chunks, a.n_seqs), 32, 0, stream>>>(a, coefs.get());
+            gdn_chunk<COLS><<<dim3(a.H * a.n_seqs, D / (COLS * 4)), dim3(32, 4), 0, stream>>>(a, coefs.get());
+            CUDA_CHECK(cudaGetLastError());
+            return true;
+        }
+    }
     const int warp_size = ggml_cuda_info().devices[device].warp_size;
     gdn_single<T, 16, 64><<<a.H * a.n_seqs * 2, dim3(warp_size, 256 / warp_size), sizeof(shared<16, 64>), stream>>>(a);
 #else
@@ -528,5 +757,5 @@ bool ggml_cuda_gdn_mma_launch(int device, const ggml_cuda_gdn_mma_args<T> & a, c
 
 template bool ggml_cuda_gdn_mma_supported<float>(int, const ggml_cuda_gdn_mma_args<float> &);
 template bool ggml_cuda_gdn_mma_supported<nv_bfloat16>(int, const ggml_cuda_gdn_mma_args<nv_bfloat16> &);
-template bool ggml_cuda_gdn_mma_launch<float>(int, const ggml_cuda_gdn_mma_args<float> &, cudaStream_t);
-template bool ggml_cuda_gdn_mma_launch<nv_bfloat16>(int, const ggml_cuda_gdn_mma_args<nv_bfloat16> &, cudaStream_t);
+template bool ggml_cuda_gdn_mma_launch<float>(ggml_backend_cuda_context &, const ggml_cuda_gdn_mma_args<float> &, cudaStream_t);
+template bool ggml_cuda_gdn_mma_launch<nv_bfloat16>(ggml_backend_cuda_context &, const ggml_cuda_gdn_mma_args<nv_bfloat16> &, cudaStream_t);

@@ -351,8 +351,13 @@ void ggml_cuda_mul_mat_q(
         const int si1  = ids->nb[1] / ggml_element_size(ids);
         const int sis1 = nb12 / nb11;
 
+        ggml_cuda_pool_alloc<int32_t> tmp(ctx.pool());
+        if (const int64_t n_tmp = ggml_cuda_mm_ids_n_tmp(ne02, ne12, n_expert_used); n_tmp > 0) {
+            tmp.alloc(n_tmp);
+        }
+
         ggml_cuda_launch_mm_ids_helper((const int32_t *) ids->data, ids_src1.get(), ids_dst.get(), tile_spec.get(),
-            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, stream);
+            ne02, ne12, n_expert_used, ne11, J_best, si1, sis1, /*write_inverse =*/ dedup_bcast, dst_d, ne0, s1, s2, dst->type, tmp.ptr, stream);
         CUDA_CHECK(cudaGetLastError());
     }
 

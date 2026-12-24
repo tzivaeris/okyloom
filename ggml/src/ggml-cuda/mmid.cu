@@ -70,6 +70,31 @@ static __device__ __forceinline__ void dump_store(
     ggml_cuda_syncwarp(); // the caller refills the store after this
 }
 
+// Writes the tiles of the columns [nex_prev, nex_prev + n_dumped) of an expert, -1 for the skipped slots.
+static __device__ __forceinline__ void write_tile_specs(
+        ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const uint3 tile_width, const int expert, const int nex_prev, const int n_dumped) {
+    int col_low  = nex_prev;
+    int col_high = nex_prev + min(int(tile_width.z), n_dumped);
+
+    // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
+    // The tiles of the skipped slots are empty, no matrix multiplication is done for them.
+    while (col_high > int(fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z)) {
+        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width) + max(expert, 0)]
+            = {expert, col_low, expert < 0 ? col_low : col_high, /*padding =*/ 0};
+
+        col_low  = col_high;
+        col_high = min(col_high + int(tile_width.z), nex_prev + n_dumped);
+    }
+
+    if (expert < 0) {
+        return;
+    }
+
+    // Finally, at most one extra tile_spec between the seams per expert.
+    tile_spec[fastdiv(nex_prev + n_dumped + tile_width.z - 1, tile_width) + expert]
+        = {expert, col_low, col_high, /*padding =*/ 0};
+}
+
 constexpr int n_unroll = 4; // Manually unroll this many loop iterations for better performance.
 
 // Helper function for mul_mat_id, converts ids to a more convenient format and zeroes the dst rows of the skipped slots.
@@ -254,26 +279,7 @@ static __global__ void mm_ids_helper(
         return;
     }
 
-    int col_low  = nex_prev;
-    int col_high = nex_prev + min(int(tile_width.z), n_dumped);
-
-    // The while loop covers all tiles at the seams containing the column with % tile_width == 0.
-    // The tiles of the skipped slots are empty, no matrix multiplication is done for them.
-    while (col_high > int(fastdiv(col_low + tile_width.z - 1, tile_width) * tile_width.z)) {
-        tile_spec[fastdiv(col_low + tile_width.z - 1, tile_width) + max(expert, 0)]
-            = {expert, col_low, expert < 0 ? col_low : col_high, /*padding =*/ 0};
-
-        col_low  = col_high;
-        col_high = min(col_high + int(tile_width.z), nex_prev + n_dumped);
-    }
-
-    if (expert < 0) {
-        return;
-    }
-
-    // Finally, at most one extra tile_spec between the seams per expert.
-    tile_spec[fastdiv(nex_prev + n_dumped + tile_width.z - 1, tile_width) + expert]
-        = {expert, col_low, col_high, /*padding =*/ 0};
+    write_tile_specs(tile_spec, tile_width, expert, nex_prev, n_dumped);
 }
 
 template <int n_expert_used_template, ggml_type type_dst>
@@ -365,13 +371,169 @@ static void launch_mm_ids_helper_switch_n_expert_used(
     }
 }
 
+// For large batches mm_ids_helper is slow: each expert reads the ids of all tokens. The three kernels below give the same result with a counting
+// sort that reads the ids twice. Bin 0 holds the skipped slots (id -1), bin e + 1 the slots of expert e. counts is [n_bins][n_chunks].
+// The order of the columns of an expert within a chunk is not fixed, the columns do not depend on each other.
+constexpr int mm_ids_sort_nthreads = 256;
+constexpr int mm_ids_sort_max_bins = 4096;
+
+__launch_bounds__(mm_ids_sort_nthreads, 1)
+static __global__ void mm_ids_sort_count(
+        const int32_t * __restrict__ ids, int32_t * __restrict__ counts, const int n_tokens, const int n_expert_used, const int si1, const int n_bins) {
+    extern __shared__ int32_t data_mm_ids_sort[];
+    int32_t * count = data_mm_ids_sort;
+
+    for (int b = threadIdx.x; b < n_bins; b += blockDim.x) {
+        count[b] = 0;
+    }
+    __syncthreads();
+
+    const int it_low  = int64_t(n_tokens)* blockIdx.x      / gridDim.x;
+    const int it_high = int64_t(n_tokens)*(blockIdx.x + 1) / gridDim.x;
+    for (int i = it_low*n_expert_used + threadIdx.x; i < it_high*n_expert_used; i += blockDim.x) {
+        const int it = i / n_expert_used;
+        const int id = ids[it*si1 + (i - it*n_expert_used)];
+        atomicAdd(count + id + 1, 1);
+    }
+    __syncthreads();
+
+    for (int b = threadIdx.x; b < n_bins; b += blockDim.x) {
+        counts[b*gridDim.x + blockIdx.x] = count[b];
+    }
+}
+
+// Replaces the counts by the first column of each bin in each chunk and writes the tiles.
+__launch_bounds__(mm_ids_sort_nthreads, 1)
+static __global__ void mm_ids_sort_offsets(
+        int32_t * __restrict__ counts, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, const int n_bins, const int n_chunks, const uint3 tile_width) {
+    extern __shared__ int32_t data_mm_ids_sort[];
+    int32_t * start = data_mm_ids_sort; // n_bins + 1
+
+    for (int b = threadIdx.x; b < n_bins; b += blockDim.x) {
+        int sum = 0;
+        for (int c = 0; c < n_chunks; ++c) {
+            sum += counts[b*n_chunks + c];
+        }
+        start[b] = sum;
+    }
+    __syncthreads();
+
+    if (threadIdx.x == 0) {
+        int sum = 0;
+        for (int b = 0; b < n_bins; ++b) {
+            const int n = start[b];
+            start[b] = sum;
+            sum += n;
+        }
+        start[n_bins] = sum;
+    }
+    __syncthreads();
+
+    for (int b = threadIdx.x; b < n_bins; b += blockDim.x) {
+        int col = start[b];
+        for (int c = 0; c < n_chunks; ++c) {
+            const int n = counts[b*n_chunks + c];
+            counts[b*n_chunks + c] = col;
+            col += n;
+        }
+        write_tile_specs(tile_spec, tile_width, b - 1, start[b], start[b + 1] - start[b]);
+    }
+}
+
+template <ggml_type type_dst>
+__launch_bounds__(mm_ids_sort_nthreads, 1)
+static __global__ void mm_ids_sort_place(
+        const int32_t * __restrict__ ids, const int32_t * __restrict__ counts, int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst,
+        const int n_tokens, const int n_expert_used, const int nchannels_y, const int si1, const int sis1, const bool write_inverse, const int n_bins,
+        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst) {
+    typedef ggml_cuda_float_type_t<type_dst> dst_t;
+    extern __shared__ int32_t data_mm_ids_sort[];
+    int32_t * next = data_mm_ids_sort;
+
+    for (int b = threadIdx.x; b < n_bins; b += blockDim.x) {
+        next[b] = counts[b*gridDim.x + blockIdx.x];
+    }
+    __syncthreads();
+
+    const int it_low  = int64_t(n_tokens)* blockIdx.x      / gridDim.x;
+    const int it_high = int64_t(n_tokens)*(blockIdx.x + 1) / gridDim.x;
+    for (int i = it_low*n_expert_used + threadIdx.x; i < it_high*n_expert_used; i += blockDim.x) {
+        const int it  = i / n_expert_used;
+        const int iex = i - it*n_expert_used;
+        const int id  = ids[it*si1 + iex];
+        const int col = atomicAdd(next + id + 1, 1);
+
+        ids_dst[col] = i;
+        if (write_inverse) {
+            ids_src1[i] = col;
+        } else {
+            ids_src1[col] = it*sis1 + iex % nchannels_y;
+        }
+
+        if (id < 0) {
+            dst_t * dst_row = dst + it*stride_col_dst + iex*stride_channel_dst;
+            for (int ir = 0; ir < nrows; ++ir) {
+                dst_row[ir] = ggml_cuda_cast<dst_t>(0.0f);
+            }
+        }
+    }
+}
+
+// The chunks of the counting sort, 0 if mm_ids_helper is to be used.
+static int mm_ids_sort_n_chunks(const int64_t n_experts, const int64_t n_tokens, const int64_t n_expert_used) {
+    if (n_experts + 1 > mm_ids_sort_max_bins || n_tokens*n_expert_used < 4096 || n_experts < 32) {
+        return 0;
+    }
+    return std::min<int64_t>(ggml_cuda_info().devices[ggml_cuda_get_device()].nsm, (n_tokens*n_expert_used + 1023) / 1024);
+}
+
+int64_t ggml_cuda_mm_ids_n_tmp(const int64_t n_experts, const int64_t n_tokens, const int64_t n_expert_used) {
+    return (n_experts + 1) * mm_ids_sort_n_chunks(n_experts, n_tokens, n_expert_used);
+}
+
+template <ggml_type type_dst>
+static void launch_mm_ids_sort(
+        const int32_t * __restrict__ ids,
+        int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec, int32_t * __restrict__ tmp,
+        const int n_chunks, const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
+        const int si1, const int sis1, const bool write_inverse,
+        ggml_cuda_float_type_t<type_dst> * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst,
+        cudaStream_t stream) {
+    const int    n_bins        = n_experts + 1;
+    const size_t nbytes_shared = (n_bins + 1) * sizeof(int32_t);
+    const dim3   num_blocks(n_chunks, 1, 1);
+    const dim3   block_size(mm_ids_sort_nthreads, 1, 1);
+
+    mm_ids_sort_count<<<num_blocks, block_size, nbytes_shared, stream>>>(ids, tmp, n_tokens, n_expert_used, si1, n_bins);
+    mm_ids_sort_offsets<<<1, block_size, nbytes_shared, stream>>>(tmp, tile_spec, n_bins, n_chunks, init_fastdiv_values(tile_width));
+    mm_ids_sort_place<type_dst><<<num_blocks, block_size, nbytes_shared, stream>>>(
+        ids, tmp, ids_src1, ids_dst, n_tokens, n_expert_used, nchannels_y, si1, sis1, write_inverse, n_bins,
+        dst, nrows, stride_channel_dst, stride_col_dst);
+}
+
 void ggml_cuda_launch_mm_ids_helper(
         const int32_t * __restrict__ ids,
         int32_t * __restrict__ ids_src1, int32_t * __restrict__ ids_dst, ggml_cuda_mm_id_tile_spec * __restrict__ tile_spec,
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
         void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst,
-        cudaStream_t stream) {
+        int32_t * __restrict__ tmp, cudaStream_t stream) {
+    const int n_chunks = tmp && !ggml_cuda_mm_ids_tiles_by_col(n_experts, int64_t(n_tokens)*n_expert_used, tile_width) ?
+        mm_ids_sort_n_chunks(n_experts, n_tokens, n_expert_used) : 0;
+    if (n_chunks > 0) {
+        if (type_dst == GGML_TYPE_F32) {
+            launch_mm_ids_sort<GGML_TYPE_F32>(ids, ids_src1, ids_dst, tile_spec, tmp, n_chunks,
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
+                (float *) dst, nrows, stride_channel_dst, stride_col_dst, stream);
+        } else {
+            GGML_ASSERT(type_dst == GGML_TYPE_BF16);
+            launch_mm_ids_sort<GGML_TYPE_BF16>(ids, ids_src1, ids_dst, tile_spec, tmp, n_chunks,
+                n_experts, n_tokens, n_expert_used, nchannels_y, tile_width, si1, sis1, write_inverse,
+                (nv_bfloat16 *) dst, nrows, stride_channel_dst, stride_col_dst, stream);
+        }
+        return;
+    }
+
     switch (type_dst) {
         case GGML_TYPE_F32:
             launch_mm_ids_helper_switch_n_expert_used<GGML_TYPE_F32>(ids, ids_src1, ids_dst, tile_spec,

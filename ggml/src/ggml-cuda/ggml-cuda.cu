@@ -2745,6 +2745,12 @@ struct ggml_cuda_op_profile {
             while (e < key.size() && isdigit(key[e])) { ++e; }
             if (e > d + 1) { key.erase(d, e - d); }
         }
+        // unnamed products: the weight and its shape say which one it is
+        if (first->op == GGML_OP_MUL_MAT || first->op == GGML_OP_CONCAT || first->op == GGML_OP_FLASH_ATTN_EXT) {
+            const ggml_tensor * w = first->src[0];
+            key += std::string(" ") + ggml_type_name(w->type) + " " + std::to_string(w->ne[0]) + "x" + std::to_string(w->ne[1]) + "x" + std::to_string(w->ne[2]) +
+                " * " + ggml_type_name(first->src[1]->type) + " " + std::to_string(first->src[1]->ne[1]) + "x" + std::to_string(first->src[1]->ne[2]);
+        }
         entry & e = entries[key];
         e.ms += ms(t_last, t);
         e.n++;

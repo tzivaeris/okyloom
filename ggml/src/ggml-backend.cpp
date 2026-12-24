@@ -1346,14 +1346,14 @@ static bool ggml_backend_sched_is_host_weight(const struct ggml_tensor * t) {
 }
 
 // the experts of a large batch: almost all of them are used, so the upload need not wait for the ids
-// below 28 choices per expert (1400 tokens with 10 of 512 experts) the experts that are used take less time to upload than all of them
+// below 32 choices per expert (1600 tokens with 10 of 512 experts) the experts that are used take less time to upload than all of them
 static bool ggml_backend_sched_can_upload_ahead(ggml_backend_sched_t sched, const struct ggml_backend_sched_split * split, int input_id, const struct ggml_tensor * first) {
     if (sched->callback_ahead == NULL || sched->n_copies > 1 || !split->inputs[input_id].is_split_copy) {
         return false;
     }
     const struct ggml_tensor * input = split->inputs[input_id].tensor;
     return first->op == GGML_OP_MUL_MAT_ID && first->src[0] == split->inputs[input_id].copy && ggml_backend_sched_is_host_weight(input) &&
-        ggml_nelements(first->src[2]) >= 28*input->ne[2];
+        ggml_nelements(first->src[2]) >= 32*input->ne[2];
 }
 
 static void ggml_backend_sched_graph_inputs_grow(ggml_backend_sched_t sched) {
@@ -2756,8 +2756,9 @@ ggml_backend_sched_t ggml_backend_sched_new(
     sched->galloc = ggml_gallocr_new_n(sched->bufts, n_backends);
     sched->op_offload = op_offload;
 
+    // three: gate, up and down of the next MoE layer are uploaded while the layer before computes
     const char * GGML_SCHED_AHEAD_SPLITS = getenv("GGML_SCHED_AHEAD_SPLITS");
-    sched->ahead_splits = GGML_SCHED_AHEAD_SPLITS ? std::clamp(atoi(GGML_SCHED_AHEAD_SPLITS), 0, GGML_SCHED_AHEAD_EVENTS/2) : 1;
+    sched->ahead_splits = GGML_SCHED_AHEAD_SPLITS ? std::clamp(atoi(GGML_SCHED_AHEAD_SPLITS), 0, GGML_SCHED_AHEAD_EVENTS/2) : 3;
 
     ggml_backend_sched_reset(sched);
 

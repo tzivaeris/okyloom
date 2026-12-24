@@ -27,4 +27,7 @@ void ggml_cuda_launch_mm_ids_helper(
         const int n_experts, const int n_tokens, const int n_expert_used, const int nchannels_y, const int tile_width,
         const int si1, const int sis1, const bool write_inverse,
         void * __restrict__ dst, const int nrows, const int64_t stride_channel_dst, const int64_t stride_col_dst, const ggml_type type_dst,
-        cudaStream_t stream);
+        int32_t * __restrict__ tmp, cudaStream_t stream);
+
+// size of tmp in values: a large batch is sorted with it, 0 if the batch does not need it (tmp may be nullptr then)
+int64_t ggml_cuda_mm_ids_n_tmp(int64_t n_experts, int64_t n_tokens, int64_t n_expert_used);
