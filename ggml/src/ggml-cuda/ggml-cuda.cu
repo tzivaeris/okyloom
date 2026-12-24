@@ -2622,6 +2622,14 @@ static std::vector<ggml_cuda_graph_cluster> ggml_cuda_graph_get_clusters(cudaGra
 #endif // USE_CUDA_GRAPH_CLUSTER_CHECK
 
 static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instance, cudaGraph_t cuda_graph, int device) {
+#ifdef GGML_USE_HIP
+    // after hipGraphExecUpdate a launch can still run with the old addresses (ROCm 7.10): the kernels then read a buffer that was freed
+    // or used for something else. A new executable has never done it
+    CUDA_CHECK(cudaGraphExecDestroy(instance));
+    instance.handle = nullptr;
+    CUDA_CHECK(cudaGraphInstantiate(&instance.handle, cuda_graph, nullptr, nullptr, 0));
+    GGML_UNUSED(device);
+#else
 #ifdef USE_CUDA_GRAPH_CLUSTER_CHECK
     std::vector<ggml_cuda_graph_cluster> clusters = ggml_cuda_graph_get_clusters(cuda_graph, device);
     if (instance.clusters != clusters) {
@@ -2660,6 +2668,7 @@ static void ggml_cuda_graph_update_executable(ggml_cuda_graph_instance & instanc
     } else {
         GGML_ASSERT(stat == cudaSuccess);
     }
+#endif // GGML_USE_HIP
 }
 
 // number of ggml nodes per CUDA graph chunk, 0 captures the whole ggml graph as one CUDA graph

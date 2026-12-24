@@ -146,3 +146,12 @@ Next, by what is left of 13 s of kernels for 28K tokens:
 - A `10240x4` product takes 34 ms in the library: about 1%.
 - **Prompts of 100 to 1,000 tokens**, the turns of an agent, wait for the uploads of the experts they use: 0.5 to 1.4 s.
 - Inkling 2 Mini reads at 720 tok/s only: not profiled yet.
+
+## A crash after the first long prompt (2026-12-25)
+
+- With a drafter, about one fresh start in five to ten ended with `an illegal memory access was encountered` when a long prompt followed the first reply.
+  The drafter's compute buffer grew, and a kernel still read the old one, always 4 KiB after its start.
+- `hipGraphExecUpdate` is the cause (ROCm 7.10): a launch after it can run with the old addresses. 9 of 28 starts failed with the update, also when the
+  HDP was flushed after it, none of 42 with a new executable instead. No cost: 89 tok/s and the same memory over 100 requests.
+- To repeat it: a reply of 64 tokens, then a prompt of 2,200 tokens, on a fresh server each time, `LLAMA_GRAPH_REUSE_DISABLE=1` for more updates.
+  Tests that begin with a long prompt do not find it.
