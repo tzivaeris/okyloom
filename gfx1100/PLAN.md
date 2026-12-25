@@ -186,13 +186,19 @@ Qwen3.8-Flash-Next, five edits of a file, two rounds that agree within 1%:
 `--mmproj FILE` works with Qwen4 35B-A3B, Inkling 2 Mini, Qwen3.8-Flash-Next (also with its MTP drafter) and Mistral 5 Nano: shapes, a table with
 Greek names, a bar chart, a 10-megapixel picture, ten pictures in one message and a picture after 17K tokens of code were all read right.
 
+Writing speed on prompts the model had not seen (a repeated prompt is drafted from its own copy and looks faster):
+
 | | text only | with pictures |
 |---|---|---|
-| Qwen4, 128K | 91 tok/s | 53: it no longer fits the card and its experts go to a cache |
-| Qwen4, 64K | | 92, wholly on the card |
-| Inkling 2 Mini, 64K | 85 | 85 |
-| Flash-Next with drafter, 64K | 96 | 91 |
-| Mistral 5 Nano, 64K | 55 | 48 |
+| Qwen4, 64K | | 93 to 94 tok/s, wholly on the card |
+| Qwen4, 128K | 94 | 53: it no longer fits the card and its experts go to a cache |
+| Qwen3.6, 128K | 118 to 134 | 121 to 126 |
+| Inkling 2 Mini, 128K | 60 | 60 |
+| Mistral 5 Nano, 128K | 45 to 49 | 41 to 44 |
+| Flash-Next with drafter, 64K | 92 to 106 | 85 to 98 |
 
-- The check for a model that fits wholly leaves too little room for pictures: Qwen4 with 96K left 80 MiB of the card after a photo, with 64K 540.
-  To do: count the picture part and its buffers there.
+- The check for a model that fits wholly halved the whole margin, with the room of the picture part in it. It now halves only our own margin
+  (`fit_params_media`): Qwen4 with 96K had 80 MiB of the card left after a photo, and now 1051 with its experts in a cache (72 to 75 tok/s);
+  with 64K it stays wholly on the card.
+- Qwen3.6 misread numbers in small pictures, on the processor too: 17 of 24 right. With at least 1024 tokens a picture, 24 of 24, for half a second
+  more a picture. The launcher asks for that with the Qwen models llama.cpp warns about; Qwen4 reads all 24 without it.

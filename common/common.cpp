@@ -1371,6 +1371,11 @@ void common_moe_cache_fit(common_params & params) {
     auto margin = [&](size_t i) {
         return (int64_t) params.fit_params_target[std::min(i, params.fit_params_target.size() - 1)];
     };
+    // the margin of a model that is wholly on the devices: half of it, but all of what a multimodal projector will take
+    auto margin_whole = [&](size_t i) {
+        const int64_t media = i < params.fit_params_media.size() ? (int64_t) params.fit_params_media[i] : 0;
+        return media + (margin(i) - media)/2;
+    };
     auto used = [](const common_device_memory_data & d) {
         return (int64_t) (d.model + d.context + d.compute);
     };
@@ -1469,13 +1474,13 @@ void common_moe_cache_fit(common_params & params) {
         int64_t free_sum = 0;
         int64_t used_sum = 0;
         for (size_t i = 0; i < m.devs.size(); i++) {
-            fits      = fits && room_dev(m, i) + 64*MiB + margin(i)/2 >= 0;
+            fits      = fits && room_dev(m, i) + 64*MiB + margin(i) - margin_whole(i) >= 0;
             free_sum += m.mem[i].free;
             used_sum += used(m.mem[i]);
         }
         if (fits && size_user == 0) {
-            for (size_t & target : params.fit_params_target) {
-                target /= 2; // for --fit, which runs after this and would move layers to the CPU
+            for (size_t i = 0; i < params.fit_params_target.size(); i++) {
+                params.fit_params_target[i] = (size_t) margin_whole(i); // for --fit, which runs after this and would move layers to the CPU
             }
             LOG_INF("%s: the model fits in the device memory (%" PRId64 " of %" PRId64 " MiB free), no experts are kept in the CPU and the MoE cache is not used\n",
                 __func__, used_sum/MiB, free_sum/MiB);

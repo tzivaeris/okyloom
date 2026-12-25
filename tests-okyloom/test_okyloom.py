@@ -71,6 +71,16 @@ class Okyloom(unittest.TestCase):
         gguf(self.d + "/big-00001-of-00002.gguf", {"blk.0.ffn_up_exps.weight": 25 * G}, expert_count=8); gguf(self.d + "/big-00002-of-00002.gguf", {"blk.1.ffn_up_exps.weight": 25 * G})
         self.assertIn("-lm mmap", self.plan("big-00001-of-00002").stdout)
         self.assertIn("-fitt 3072", self.plan("big", "-md", "drafter.gguf").stdout)
+    def test_pictures(self):
+        G = 1 << 30; open(self.d + "/mem", "w").write("MemAvailable: %d kB\n" % (58 << 20)); self.env["OKYLOOM_MEMINFO"] = self.d + "/mem"
+        gguf(self.d + "/near.gguf", {"blk.0.ffn_up_exps.weight": 20 * G, "output.weight": G}, expert_count=8)
+        with open(self.d + "/mmproj.gguf", "wb") as f: f.truncate(2 * G)
+        self.assertNotIn("-lm", self.plan("near").stdout); self.assertIn("-lm dio", self.plan("near", "--mmproj", self.d + "/mmproj.gguf").stdout)  # the picture part counts
+        self.assertNotIn("-lm", self.plan("near", "--mmproj", self.d + "/mmproj.gguf", "--no-mmproj-offload").stdout)
+        mod = {"__name__": "okyloom", "__file__": ROOT + "/okyloom"}; exec(compile(open(ROOT + "/okyloom").read(), "okyloom", "exec"), mod)
+        words = lambda arch, *given: [w for o, _, _ in (mod.update(gguf_info=lambda p, t=None: {"general.architecture": arch}) or mod["choose"]("x", list(given), 24 * G)) for w in o]
+        self.assertIn("--image-min-tokens", words("qwen35moe", "--mmproj", "m")); self.assertNotIn("--image-min-tokens", words("qwen35moe"))
+        self.assertNotIn("--image-min-tokens", words("qwen4moe", "--mmproj", "m")); self.assertNotIn("--image-min-tokens", words("qwen35moe", "--mmproj", "m", "--image-min-tokens", "64"))
     def test_room_in_ram(self):
         mod = {"__name__": "okyloom", "__file__": ROOT + "/okyloom"}; exec(compile(open(ROOT + "/okyloom").read(), "okyloom", "exec"), mod); ran, said = [], []
         mod["subprocess"] = type("S", (), dict(run=lambda *a, **k: ran.append(a) or type("R", (), dict(returncode=0)), DEVNULL=None, SubprocessError=subprocess.SubprocessError)); mod["say"] = said.append

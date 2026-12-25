@@ -204,10 +204,14 @@ def choose(path, given, vram):
     drafter = has(given, "-md", "--spec-draft-model", "--model-draft", "-hfd", "--spec-draft-hf")
     margin = (2048 if vram >= 15 << 30 else 1536) + (1024 if drafter else 0)
     add("base", ["-fitt", str(margin)], "room left on the card: a full card falls to about 1 token a second", "-fitt", "--fit-target")
+    pictures = os.path.expanduser(option(given, "", "-mm", "--mmproj"))
+    if pictures and arch.startswith(("qwen2vl", "qwen3vl", "qwen35")):
+        add("base", ["--image-min-tokens", "1024"], "these Qwen models misread numbers in small pictures with fewer", "--image-min-tokens")
     if experts:
         if not has(given, "--moe-cache-mib"):
             add("base", ["--moe-cache-fit"], "the busiest experts stay on the card", "--moe-cache-fit")
         in_experts, in_rest = model_size(path)
+        if os.path.isfile(pictures) and not has(given, "--no-mmproj-offload"): in_rest += os.path.getsize(pictures)
         if vram and in_experts + in_rest + (margin << 20) > vram:
             if ram_free() - in_experts >= RAM_LEFT:
                 add("base", ["-lm", "dio"], "larger than the card: the rest in RAM the card reads, loaded past the file cache", "-lm", "--load-mode", "--no-mmap", "--mlock")

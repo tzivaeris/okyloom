@@ -42,6 +42,7 @@ a coding agent in the browser, install and start it: Account & settings → Tool
 ```bash
 ./okyloom serve model.gguf -c 40960      # an OpenAI-compatible server on http://127.0.0.1:9931
 ./okyloom plan model.gguf                # what it would start, and why
+./okyloom serve model.gguf --mmproj mmproj.gguf   # with the model's picture file: it reads pictures too
 ```
 
 `okyloom` reads the model and the card and chooses the settings; any `llama-server` option you add wins over its choice.
