@@ -223,3 +223,23 @@ to an earlier point. That was most of what looked like "the last 4 tokens". One 
 - `bench/turns.py` measures the turns and checks the returns. The last 4 tokens stay on their own: without the save after them, each reply that the
   template shortens (thinking that is dropped) would cost the whole message again.
 - What is left in a short turn of Flash-Next is the experts that the new tokens bring over the bus: about 330 of 500 ms for 70 tokens.
+
+## A graph kept for each draft length (2026-12-25)
+
+A draft has 1 to 5 tokens, and each change of its length replaced the graph of the last step: 3.7 ms to build, place and capture the new one, in 30% of
+the steps of Qwen3.8-Flash-Next, and once or twice a step for the drafter. Batches of up to 8 tokens now keep a graph for each length, each with its own
+scheduler in the same compute buffers (`step_plans` in `src/llama-context.cpp`, `LLAMA_STEP_PLANS=0` turns it off).
+
+| Flash-Next with its drafter, tok/s | before | after |
+|---|---|---|
+| Python, Go, prose | 96, 107, 74 | 100, 110, 83 |
+| five edits | 96 to 114 | 98 to 115 |
+| 48 mixed requests, medians over the run | 67 to 87 | 76 to 95 |
+
+- 84 of 84 replies are the same on six models; models without a drafter of their own write as fast as before. 20 MiB more on the card, 200 after long prompts.
+- What is left are the rebuilds when the chat grows past a block of 256 cells, once for each length.
+- Where a step of 44 to 50 ms goes, by the profile less what its waits cost: expert products 9 to 10 ms (near the speed of the memory), copies of missing
+  experts 7 to 12, the hyper-connections 4, choosing and weighing experts 3, the drafter's output matrix 2.5 to 3, the shared expert 2.5, attention 4 to 5.5.
+- More room for experts is worth little: 1 to 1.5 GB more gave 0 to 2%, since most of them are copied ahead of time.
+- Tried without gain: the drafter's experts at 2 or 3 bits, or in a cache; one hardware queue (a quarter slower with long prompts).
+- Next: the kernel of the hyper-connections (95 times 35 us for little work), fewer launches around the experts, sampling on the host (0.9 ms).

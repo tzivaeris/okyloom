@@ -857,6 +857,15 @@ static int llama_graph_n_input_tensors(ggml_cgraph * gf) {
     return (int) users.size();
 }
 
+void llama_context::sched_set_callbacks(ggml_backend_sched_t sched) {
+    ggml_backend_sched_set_copy_callback(sched, sched_copy_experts, this);
+    if (const char * env = getenv("LLAMA_EXPERTS_AHEAD"); env == nullptr || atoi(env) != 0) {
+        ggml_backend_sched_set_ahead_callback(sched, sched_upload_experts, this);
+        ggml_backend_sched_set_ahead_min_tokens(sched, ahead_min_tokens);
+    }
+    ggml_backend_sched_set_realloc_callback(sched, sched_graph_realloc, this);
+}
+
 void llama_context::sched_new(const sched_params & params) {
     // reusing the scheduler avoids reallocating its buffers (incl. the compute buffers)
     if (sched && params.can_reuse(sched_params_cur)) {
@@ -879,13 +888,7 @@ void llama_context::sched_new(const sched_params & params) {
                 backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), params.max_nodes, params.parallel, params.op_offload);
 
     sched.reset(sched_next);
-
-    ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
-    if (const char * env = getenv("LLAMA_EXPERTS_AHEAD"); env == nullptr || atoi(env) != 0) {
-        ggml_backend_sched_set_ahead_callback(sched.get(), sched_upload_experts, this);
-        ggml_backend_sched_set_ahead_min_tokens(sched.get(), ahead_min_tokens);
-    }
-    ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
+    sched_set_callbacks(sched.get());
 
     if (parent != nullptr) {
         sched_child = true;
@@ -1030,6 +1033,8 @@ void llama_context::sched_reserve() {
     }
 
     sched_need_reserve = false;
+
+    step_plan_clear();
 
     LLAMA_LOG_INFO("%s: reserving ...\n", __func__);
 
@@ -1337,6 +1342,9 @@ bool llama_context::memory_update(bool optimize) {
                     return false;
                 }
         }
+
+        // the update moves the cells that the kept graphs were built for, and its own graphs use the main scheduler
+        step_plan_clear();
 
         // reset the previous graph results to make sure that they won't be reused
         // TODO: make mctx->apply() report if a graph reserve is needed, then reset graph results only if the memory module reset the scheduler
@@ -2158,12 +2166,68 @@ bool llama_context::set_adapter_cvec(
     return res;
 }
 
+void llama_context::step_plan_use(uint32_t n_tokens) {
+    if (n_tokens == step_plan_cur) {
+        return;
+    }
+
+    // the graphs share the compute buffers: the device must be done with one before the inputs of another are written
+    ggml_backend_sched_synchronize(sched.get());
+
+    auto swap_with = [&](step_plan & plan) {
+        std::swap(sched,              plan.sched);
+        std::swap(gf_res_prev,        plan.gf_res_prev);
+        std::swap(gf_res_prev_active, plan.gf_res_prev_active);
+    };
+
+    // put the scheduler in use back in its place, the main one is in use after this
+    if (step_plan_cur != 0) {
+        swap_with(step_plans[step_plan_cur]);
+        swap_with(step_plans[0]);
+        step_plan_cur = 0;
+    }
+    if (n_tokens == 0) {
+        return;
+    }
+
+    auto & plan = step_plans[n_tokens];
+    if (!plan.sched) {
+        // the scheduler grows with its first graph, max_nodes is for the largest one
+        const size_t n_nodes = std::min<size_t>(sched_params_cur.max_nodes, 4096);
+        plan.sched.reset(ggml_backend_sched_new_child(sched.get(),
+                backend_ptrs.data(), backend_buft.data(), backend_ptrs.size(), n_nodes, /*parallel =*/ false, sched_params_cur.op_offload));
+        sched_set_callbacks(plan.sched.get());
+        for (auto & res : plan.gf_res_prev) {
+            res = std::make_unique<llm_graph_result>(graph_max_nodes());
+        }
+    }
+    swap_with(step_plans[0]);
+    swap_with(plan);
+    step_plan_cur = n_tokens;
+}
+
+void llama_context::step_plan_clear() {
+    step_plan_use(0);
+    for (uint32_t i = 1; i <= step_plan_max; ++i) {
+        step_plans[i] = {};
+    }
+}
+
 llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, llm_graph_type gtype, llama_memory_context_i * mctx, ggml_status & ret) {
     if (mctx && !mctx->apply()) {
         LLAMA_LOG_ERROR("%s: failed to apply memory context\n", __func__);
         ret = GGML_STATUS_FAILED;
         return nullptr;
     }
+
+    static const bool step_plans_enabled = [] {
+        const char * env = getenv("LLAMA_STEP_PLANS");
+        return env == nullptr || atoi(env) != 0;
+    }();
+    // the meta backend (split mode tensor) recycles the tensors of its graphs, and pipeline parallelism keeps several copies of the inputs
+    const bool step = step_plans_enabled && !graph_reuse_disable && ubatch.n_tokens <= step_plan_max && !cparams.pipeline_parallel && !cparams.training &&
+        gtype != LLM_GRAPH_TYPE_ENCODER && !model.no_alloc() && model.split_mode() != LLAMA_SPLIT_MODE_TENSOR;
+    step_plan_use(step ? ubatch.n_tokens : 0);
 
     auto * res = get_gf_res_prev();
     auto * gf  = res->get_gf();

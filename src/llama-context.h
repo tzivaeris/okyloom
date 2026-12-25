@@ -325,6 +325,7 @@ private:
 
     // create a new backend scheduler with the given parameters, unless the current one can be reused
     void sched_new(const sched_params & params);
+    void sched_set_callbacks(ggml_backend_sched_t sched);
 
     // reserve a small ubatch graph on a new scheduler, returns the compute buffer size it needs on each device that can lend it to the MoE cache
     std::vector<std::pair<ggml_backend_t, size_t>> moe_cache_borrow_reserve(const llama_memory_context_i * mctx);
@@ -507,6 +508,21 @@ private:
     llm_graph_result_ptr gf_res_reserve;
 
     llm_graph_result * gf_res_prev_active = nullptr;
+
+    // Okyloom: drafts have 1 to n tokens, and a graph for another number of tokens replaced the last one: it was built, placed and captured
+    // again. Small ubatches keep a graph for each number of tokens instead, each with a scheduler of its own that allocates in the same
+    // compute buffers. sched, gf_res_prev and gf_res_prev_active are always the ones in use, the others wait in step_plans.
+    struct step_plan {
+        ggml_backend_sched_ptr sched;
+        std::array<llm_graph_result_ptr, 2> gf_res_prev;
+        llm_graph_result * gf_res_prev_active = nullptr;
+    };
+    static constexpr uint32_t step_plan_max = 8; // tokens
+    std::array<step_plan, step_plan_max + 1> step_plans; // [n_tokens], [0] is the scheduler for everything else
+    uint32_t step_plan_cur = 0;
+
+    void step_plan_use(uint32_t n_tokens); // 0 for the main scheduler
+    void step_plan_clear();
 
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
