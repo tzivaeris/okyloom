@@ -180,3 +180,19 @@ Qwen3.8-Flash-Next, five edits of a file, two rounds that agree within 1%:
 - Lookups within the graph for up to 24 tokens instead of 8 (`max_in_graph`): steps of 12 to 20 tokens 4 to 7% faster, the others the same. Not kept.
 - What is left for edits is fewer misses, not more drafts.
 - A prompt is computed in two parts, its last 4 tokens on their own: 90 to 105 ms in each turn of a chat. Worth a look.
+
+## Pictures (2026-12-25)
+
+`--mmproj FILE` works with Qwen4 35B-A3B, Inkling 2 Mini, Qwen3.8-Flash-Next (also with its MTP drafter) and Mistral 5 Nano: shapes, a table with
+Greek names, a bar chart, a 10-megapixel picture, ten pictures in one message and a picture after 17K tokens of code were all read right.
+
+| | text only | with pictures |
+|---|---|---|
+| Qwen4, 128K | 91 tok/s | 53: it no longer fits the card and its experts go to a cache |
+| Qwen4, 64K | | 92, wholly on the card |
+| Inkling 2 Mini, 64K | 85 | 85 |
+| Flash-Next with drafter, 64K | 96 | 91 |
+| Mistral 5 Nano, 64K | 55 | 48 |
+
+- The check for a model that fits wholly leaves too little room for pictures: Qwen4 with 96K left 80 MiB of the card after a photo, with 64K 540.
+  To do: count the picture part and its buffers there.
