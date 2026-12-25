@@ -165,3 +165,18 @@ The turns of an agent, 39 different texts, Qwen3.8-Flash-Next with its drafter: 
 - After a reply only the card knew which experts it holds. The host now asks for that before it copies.
 - Above 1,024 tokens the experts that the last prompts used often are uploaded before the ids are known: they are 230 to 280 of the 306 that a layer uses.
 - Not below 1,024: the memory for these uploads takes 1 GB from the experts kept for writing, which then is 3% slower, for 0.1 s a turn.
+
+## Edits: longer drafts do not help (2026-12-25)
+
+Qwen3.8-Flash-Next, five edits of a file, two rounds that agree within 1%:
+
+| Drafts from | writes, tok/s |
+|---|---|
+| the MTP drafter, up to 5 tokens | 98 to 115 |
+| the drafter, and up to 16, 32 or 48 tokens of text already seen (`ngram-mod`) | 75 to 108, slower in all five |
+
+- A step with 6 tokens takes about 52 ms, one with about 20 takes 180: each more token costs about as much as writing it, because it brings
+  its own experts over the bus. Of the copied drafts 80 to 98% were accepted, so better guesses would not change it.
+- Lookups within the graph for up to 24 tokens instead of 8 (`max_in_graph`): steps of 12 to 20 tokens 4 to 7% faster, the others the same. Not kept.
+- What is left for edits is fewer misses, not more drafts.
+- A prompt is computed in two parts, its last 4 tokens on their own: 90 to 105 ms in each turn of a chat. Worth a look.
