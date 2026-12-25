@@ -92,17 +92,23 @@ same settings, 24 December 2026:
 The model writes something else in each run, so the solved tasks say that both work equally well, not that one is better. Ollama ran with
 HIP graphs off, which avoids crashes of ROCm on this machine and costs it some speed.
 
-Larger than the card, with 64 GB of RAM, in tokens a second:
+Larger than the card, with 64 GB of RAM, in tokens a second, version 0.1.2 from its archive, 25 December 2026:
 
-| Model | Writing a new program | Editing a file | Reading a 32K prompt |
+| Model | Writing a new program | Editing a file | Reading a 28K prompt |
 |---|---|---|---|
-| Mistral 5 Nano 95B-A7B Q4 (53 GB) | 46 | 51 to 79 | 1960 |
-| Qwen3.8-Flash-Next 125B IQ3_XXS (76 GB), alone | 52 | 41 to 82 | 1680 |
-| the same with its MTP drafter (`-md`, `--spec-draft-n-max 5 --spec-draft-p-min 0.5`) | 83 | 87 to 104 | 1670 |
+| Mistral 5 Nano 95B-A7B Q4 (53 GB) | 47 | 49 to 90 | 2040 |
+| Qwen3.8-Flash-Next 125B IQ3_XXS (76 GB), alone | 54 | 52 to 109 | 2130 |
+| the same with its MTP drafter (`-md`, `--spec-draft-n-max 5 --spec-draft-p-min 0.5`) | 93 | 98 to 115 | 2050 |
 
-Reading a model larger than the card gained 23 to 30% on 2026-12-23: the experts of the next step are uploaded while the card computes
-the current one. It applies to prompts of about 1,400 tokens and more. The edits of Mistral and of
-Qwen3.8-Flash-Next alone were measured before that change.
+The edited files passed their tests, but for one: Mistral's file with types and docstrings, with 0.1.1 as well.
+
+How long a chat waits before the reply starts, Qwen3.8-Flash-Next with its drafter, 39 different texts:
+
+| New text | 0.1.1 | 0.1.2 |
+|---|---|---|
+| 140 tokens | 0.73 s | 0.58 s |
+| 410 tokens | 1.10 s | 0.90 s |
+| 1,130 tokens | 1.64 s | 1.22 s |
 
 ## What works today
 
@@ -118,7 +124,7 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
 
   For RDNA4 use the `gfx120X-all` index, for RDNA2 `gfx103X-all`, for RDNA3.5 `gfx1151` (or `gfx1150`), and pass the
   card's target to `build.sh` (these builds are not yet tried).
-- A ready archive (`gfx1100/pack.sh`, 144 MB, 0.9 GB unpacked): the server, the launcher and the ROCm 7 libraries they need, for gfx1100,
+- A ready archive (`gfx1100/pack.sh`, 147 MB, 0.9 GB unpacked): the server, the launcher and the ROCm 7 libraries they need, for gfx1100,
   gfx1101 and gfx1102 (only gfx1100 has been tried). It starts on Debian 12 and 13 and Ubuntu 24.04 with no ROCm installed, as fast
   as a build on the machine itself.
 - `okyloom check` looks at the card, the driver, the account's rights and the system, and says what is missing. A processor's integrated
@@ -128,13 +134,15 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
   Mini, Qwen3.8-Flash-Next and Gemma 4 31B (text only, also from Ollama's file).
 - The expert cache's lookup on the device, which llama.cpp has for NVIDIA only: ported to RDNA, 21 of 21 of llama.cpp's
   own checks of these kernels pass. About 8% faster writing for Qwen3.8-Flash-Next.
+- The experts of the next layer are copied while the card computes the current one, chosen by the model's own router: 8 to 13% faster
+  writing of Qwen3.8-Flash-Next with its drafter.
 - HIP graphs, 8% faster writing. ROCm 7 loses about 0.7 MB of the card with each request while they are on, so no new
   ones are made once less than 1 GB is free.
 
 ## Next
 
-RAM as a level between the SSD and the card for models larger than RAM, prefetch of the experts likely next, kernels
-tuned per family, and ready archives for the other families. See [gfx1100/PLAN.md](gfx1100/PLAN.md).
+RAM as a level between the SSD and the card for models larger than RAM, kernels tuned per family, and ready archives for
+the other families. See [gfx1100/PLAN.md](gfx1100/PLAN.md).
 
 ---
 
