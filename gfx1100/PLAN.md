@@ -179,7 +179,7 @@ Qwen3.8-Flash-Next, five edits of a file, two rounds that agree within 1%:
   its own experts over the bus. Of the copied drafts 80 to 98% were accepted, so better guesses would not change it.
 - Lookups within the graph for up to 24 tokens instead of 8 (`max_in_graph`): steps of 12 to 20 tokens 4 to 7% faster, the others the same. Not kept.
 - What is left for edits is fewer misses, not more drafts.
-- A prompt is computed in two parts, its last 4 tokens on their own: 90 to 105 ms in each turn of a chat. Worth a look.
+- A prompt is computed in two parts, its last 4 tokens on their own: 90 to 105 ms in each turn of a chat. See "The turns of a chat".
 
 ## Pictures (2026-12-25)
 
@@ -202,3 +202,24 @@ Writing speed on prompts the model had not seen (a repeated prompt is drafted fr
   with 64K it stays wholly on the card.
 - Qwen3.6 misread numbers in small pictures, on the processor too: 17 of 24 right. With at least 1024 tokens a picture, 24 of 24, for half a second
   more a picture. The launcher asks for that with the Qwen models llama.cpp warns about; Qwen4 reads all 24 without it.
+
+## The turns of a chat (2026-12-25)
+
+Models whose state cannot be rolled back (the Qwen ones, Inkling 2 Mini, Mistral 5 Nano) save it a few times in each turn, so that a chat can return
+to an earlier point. That was most of what looked like "the last 4 tokens". One turn of 70 new tokens, in ms:
+
+| | Qwen3.6 | Flash-Next with drafter |
+|---|---|---|
+| three saves of 68 and 128 MiB | 3 x 30 | 3 x 47 |
+| the 1 or 2 tokens between the last reply and the new message, on their own | 17 | 37 |
+| the last 4 tokens on their own | 17 | 42 |
+
+- The card copies 128 MiB in 6 ms into memory that was written before, and in 45 into new memory, whose pages Linux clears one at a time while the
+  copy waits. The saves now take blocks from a small store of ready ones, filled by the states that are deleted and by a thread in the background
+  (`common_warm_alloc`, at most two blocks for each of two sizes). Huge pages would also help (15 ms), but Linux may move other memory to make one,
+  and moved pages stop the card.
+- The few tokens before a new message are computed together with it, with one save before them instead of one on each side. A state that a
+  turn was started from is not saved again.
+- `bench/turns.py` measures the turns and checks the returns. The last 4 tokens stay on their own: without the save after them, each reply that the
+  template shortens (thinking that is dropped) would cost the whole message again.
+- What is left in a short turn of Flash-Next is the experts that the new tokens bring over the bus: about 330 of 500 ms for 70 tokens.

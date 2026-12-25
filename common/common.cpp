@@ -26,13 +26,19 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <mutex>
 #include <random>
 #include <regex>
 #include <sstream>
 #include <string>
+#include <system_error>
 #include <thread>
 #include <unordered_set>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#endif
 
 #if defined(__APPLE__) && defined(__MACH__)
 #include <sys/types.h>
@@ -2934,6 +2940,150 @@ bool common_prompt_batch_decode(
 
     return true;
 }
+
+#if defined(__linux__)
+namespace {
+// the ready blocks of one size
+struct common_warm_blocks {
+    size_t size = 0;
+    uint64_t used = 0;
+    std::vector<void *> ready;
+};
+
+struct common_warm_store {
+    static constexpr size_t min_size = 4ull << 20;
+    static constexpr size_t max_size = 512ull << 20;
+    static constexpr size_t n_ready  = 2;       // a turn of a chat saves two or three states
+
+    std::mutex mtx;
+    common_warm_blocks sizes[2];                // the model's states and its drafter's
+    uint64_t tick = 0;
+    bool preparing = false;
+
+    static size_t round(size_t n) {             // states that grow with the chat still find a block that fits
+        const size_t mib  = 1ull << 20;
+        const size_t step = std::max(mib, n / 8 / mib * mib);
+        return (n + step - 1) / step * step;
+    }
+
+    static void * map(size_t n) {
+        void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        return p == MAP_FAILED ? nullptr : p;
+    }
+
+    common_warm_blocks * find(size_t n) {
+        for (auto & blocks : sizes) {
+            if (blocks.size == n) {
+                return &blocks;
+            }
+        }
+        return nullptr;
+    }
+
+    void prepare() {
+        std::unique_lock<std::mutex> lock(mtx);
+        while (true) {
+            size_t n = 0;
+            for (auto & blocks : sizes) {
+                if (blocks.size > 0 && blocks.ready.size() < n_ready) {
+                    n = blocks.size;
+                    break;
+                }
+            }
+            if (n == 0) {
+                break;
+            }
+
+            lock.unlock();
+            char * p = (char *) map(n);
+            if (p) {
+                const size_t page = (size_t) sysconf(_SC_PAGESIZE);
+                for (size_t i = 0; i < n; i += page) {
+                    ((volatile char *) p)[i] = 0;
+                }
+            }
+            lock.lock();
+
+            if (!p) {
+                break;
+            }
+            auto * blocks = find(n);
+            if (blocks && blocks->ready.size() < n_ready) {
+                blocks->ready.push_back(p);
+            } else {
+                munmap(p, n);
+            }
+        }
+        preparing = false;
+    }
+};
+
+common_warm_store & warm_store() {
+    static common_warm_store * store = new common_warm_store();     // never destroyed: states may outlive every static object
+    return *store;
+}
+}
+
+void * common_warm_alloc(size_t size) {
+    if (size < common_warm_store::min_size || size > common_warm_store::max_size) {
+        return nullptr;
+    }
+    auto & store = warm_store();
+    const size_t n = common_warm_store::round(size);
+
+    void * res = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(store.mtx);
+        auto * blocks = store.find(n);
+        if (!blocks) {
+            blocks = store.sizes[0].used <= store.sizes[1].used ? &store.sizes[0] : &store.sizes[1];
+            for (void * p : blocks->ready) {
+                munmap(p, blocks->size);
+            }
+            blocks->ready.clear();
+            blocks->size = n;
+        }
+        blocks->used = ++store.tick;
+        if (!blocks->ready.empty()) {
+            res = blocks->ready.back();
+            blocks->ready.pop_back();
+        }
+        if (!store.preparing) {
+            try {
+                std::thread([&store]() { store.prepare(); }).detach();
+                store.preparing = true;
+            } catch (const std::system_error &) {
+                // no thread: this block is prepared as it is written
+            }
+        }
+    }
+    if (!res) {
+        res = common_warm_store::map(n);
+        if (!res) {
+            throw std::bad_alloc();
+        }
+    }
+    return res;
+}
+
+bool common_warm_free(void * p, size_t size) {
+    if (size < common_warm_store::min_size || size > common_warm_store::max_size) {
+        return false;
+    }
+    auto & store = warm_store();
+    const size_t n = common_warm_store::round(size);
+    {
+        std::lock_guard<std::mutex> lock(store.mtx);
+        auto * blocks = store.find(n);
+        if (blocks && blocks->ready.size() < common_warm_store::n_ready) {
+            blocks->ready.push_back(p);
+            return true;
+        }
+    }
+    munmap(p, n);
+    return true;
+}
+#endif
 
 size_t common_prompt_checkpoint::size() const {
     return data_tgt.size() + data_dft.size() + data_spec.size();

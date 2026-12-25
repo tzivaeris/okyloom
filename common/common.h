@@ -1374,6 +1374,16 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // prompt utils
 //
 
+#if defined(__linux__)
+// Memory for the saved states of a chat (Okyloom). Copying 128 MiB from the card takes 6 ms into memory that has been written
+// before and 45 ms into new memory, whose pages Linux hands out and clears one by one during the copy. So blocks of 4 to 512 MiB
+// come from a small store of ready ones: what a deleted state leaves behind, and new blocks prepared in the background.
+// Returns null for other sizes; throws std::bad_alloc like the standard allocator.
+void * common_warm_alloc(size_t size);
+// returns false if the memory is not from common_warm_alloc
+bool common_warm_free(void * p, size_t size);
+#endif
+
 // leave default-inserted elements uninitialized; callers must fill them before use
 template <typename T>
 struct common_no_init_allocator : std::allocator<T> {
@@ -1396,6 +1406,17 @@ struct common_no_init_allocator : std::allocator<T> {
 
     void deallocate(T * p, size_t n) {
         munmap(p, n * sizeof(T));
+    }
+#elif defined(__linux__)
+    T * allocate(size_t n) {
+        void * p = common_warm_alloc(n * sizeof(T));
+        return p ? (T *) p : std::allocator<T>::allocate(n);
+    }
+
+    void deallocate(T * p, size_t n) {
+        if (!common_warm_free(p, n * sizeof(T))) {
+            std::allocator<T>::deallocate(p, n);
+        }
     }
 #endif
 };

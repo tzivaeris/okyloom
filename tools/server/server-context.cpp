@@ -369,6 +369,9 @@ struct server_slot {
     // the batch of the prompt ends at this point: a waiting slot copies the state from here, -1 if none
     int32_t n_tokens_split = -1;
 
+    // the size of the checkpoint this task was started from, -1 if none
+    int64_t n_tokens_restored = -1;
+
     // some cells of the sequence may belong to another slot too, they must not be shifted
     // set on both slots by copy_prefix_to(), stays until the sequence is removed
     bool shares_cells = false;
@@ -484,6 +487,7 @@ struct server_slot {
         id_task_donor  = -1;
         n_tokens_donor = 0;
         n_tokens_split = -1;
+        n_tokens_restored = -1;
 
         if (can_speculate()) {
             spec_draft.clear();
@@ -4588,6 +4592,7 @@ private:
                                 }
 
                                 auto reuse = slot.prompt.get_reuse(n_past, has_new_tokens, n_swa_reuse, pos_min);
+                                slot.n_tokens_restored = -1;
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
@@ -4604,6 +4609,7 @@ private:
                                     } else {
                                         // restore the draft's speculative state
                                         common_speculative_set_state(spec.get(), slot.id, cur.data_spec);
+                                        slot.n_tokens_restored = cur.n_tokens;
 
                                         SLT_TRC(slot, "restored context checkpoint (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", n_past = %d, size = %.3f MiB)\n", cur.pos_min, cur.pos_max, cur.n_tokens, reuse.n_past, (float) cur.size() / 1024 / 1024);
                                     }
@@ -4787,6 +4793,9 @@ private:
 
                     const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
 
+                    // a user message starts a few tokens into this batch: the checkpoint is taken at the start of the batch instead
+                    bool ckpt_before_user = false;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4835,7 +4844,13 @@ private:
                             const auto & checkpoints = slot.prompt.checkpoints;
 
                             if (pos == last_user_pos || checkpoints.empty() || pos > checkpoints.back()->n_tokens + params_base.checkpoint_min_step) {
-                                break;
+                                // Usually only the end of the last reply comes before the message. Computing it on its own, with a
+                                // checkpoint on each side, takes longer than reading it again if the chat ever returns to this point.
+                                const int64_t n_before = batch.size() - n_tokens_prev;
+                                if (n_before > 8 || has_mtmd) {
+                                    break;
+                                }
+                                ckpt_before_user = true;
                             }
                         }
 
@@ -4892,7 +4907,7 @@ private:
                     } else {
                         // skip ordinary mid-prompt checkpoints, unless the batch starts a user
                         // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        if (!is_user_start && !near_prompt_end && !ckpt_before_user) {
                             do_checkpoint = false;
                         }
                     }
@@ -4912,8 +4927,10 @@ private:
                     // no need to create checkpoints that are too close together, unless it's the last user message
                     do_checkpoint = do_checkpoint && (
                             slot.prompt.checkpoints.empty() ||
-                            is_last_user_message || near_prompt_end ||
+                            is_last_user_message || near_prompt_end || ckpt_before_user ||
                             n_tokens_start > slot.prompt.checkpoints.back()->n_tokens + params_base.checkpoint_min_step);
+                    // the state this prompt was started from is saved already
+                    do_checkpoint = do_checkpoint && n_tokens_start != slot.n_tokens_restored;
                     SLT_DBG(slot, "main/do_checkpoint = %s, pos_min = %d, pos_max = %d\n", do_checkpoint ? "yes" : "no", pos_min, pos_max);
 
                     // note: we create the checkpoint before calling llama_decode(), so the current batch is not
