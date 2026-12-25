@@ -103,13 +103,18 @@ Larger than the card, with 64 GB of RAM, in tokens a second, version 0.1.2 from 
 
 The edited files passed their tests, but for one: Mistral's file with types and docstrings, with 0.1.1 as well.
 
-How long a chat waits before the reply starts, Qwen3.8-Flash-Next with its drafter, 39 different texts:
+How long a chat waits before the reply starts when it goes on, by how much new text the turn brings (`bench/turns.py`, both from their archives):
 
-| New text | 0.1.1 | 0.1.2 |
-|---|---|---|
-| 140 tokens | 0.73 s | 0.58 s |
-| 410 tokens | 1.10 s | 0.90 s |
-| 1,130 tokens | 1.64 s | 1.22 s |
+| Model | New text | 0.1.2 | 0.1.3 |
+|---|---|---|---|
+| Qwen3.6 35B-A3B Q4 | 80 tokens | 0.18 s | 0.10 s |
+| | 1,400 tokens | 0.63 s | 0.55 s |
+| Qwen4 35B-A3B Q4 | 80 tokens | 0.18 s | 0.09 s |
+| | 1,400 tokens | 0.64 s | 0.53 s |
+| Qwen3.8-Flash-Next with its drafter | 80 tokens | 0.68 s | 0.52 s |
+| | 1,400 tokens | 1.56 s | 1.40 s |
+| Mistral 5 Nano | 100 tokens | 0.70 s | 0.65 s |
+| | 1,400 tokens | 1.47 s | 1.42 s |
 
 ## What works today
 

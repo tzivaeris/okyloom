@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """How long a chat waits when it goes on, as an agent's does: each turn adds a new piece of code of about 60 to 2500 tokens and gets one sentence back.
-Then it returns to earlier points of a chat (the same message again, an edited one, a reply that was shortened) and asks for a word that must still be known.
+Then it returns to earlier points of a chat (the same message again, an edited one, a reply that was shortened) and asks for a name that must still be known.
 usage: turns.py OUT.jsonl MODELS.json TAG [names...]   OKYLOOM: another okyloom command to compare with"""
 import json, os, statistics as st, sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -25,14 +25,14 @@ def turns():
                     write=round(st.median(x[2] for x in v), 1)) for n, v in sorted(seen.items())}
 
 def returns():
-    base = [SYSTEM, {"role": "user", "content": "The code word is HERON-42. Read this.\n" + CODE[:9000]}]; first = chat(base)[0]
+    base = [SYSTEM, {"role": "user", "content": "Here is the start of my file heron.cpp.\n" + CODE[:9000]}]; first = chat(base)[0]
     ask = lambda reply, text: base + [{"role": "assistant", "content": reply}, {"role": "user", "content": text}]
-    word = "What was the code word?"; long = "Next part:\n" + CODE[9000:16000] + "\n" + word
-    cases = [("next", ask(first, word)), ("again", ask(first, word)), ("edited", ask(first, "Repeat the code word.")),
+    word = "What is my file called?"; long = "Next part:\n" + CODE[9000:16000] + "\n" + word
+    cases = [("next", ask(first, word)), ("again", ask(first, word)), ("edited", ask(first, "Which file did I show you first?")),
              ("shortened", ask(first.split(" ", 2)[-1], long)), ("edited after a long one", ask(first.split(" ", 2)[-1], word))]
     out = {}
     for name, messages in cases:
-        body, t = chat(messages); out[name] = dict(knows="HERON-42" in body.upper(), read=t["prompt_n"], ms=round(t["prompt_ms"]))
+        body, t = chat(messages); out[name] = dict(knows="heron" in body.lower(), read=t["prompt_n"], ms=round(t["prompt_ms"]))
     return out
 
 if __name__ == "__main__":
