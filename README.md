@@ -77,7 +77,7 @@ Okyloom writes each. Every edited file was run against its tests, and all passed
   much does. The drafting is llama.cpp's; Okyloom turns it on, starts with short drafts and lets them grow.
 - Okyloom's numbers are from one round after the last changes, Ollama's from two (Gemma 4: one). Rounds before that
   agreed within a few percent.
-- Reading long prompts is about even, from 6% slower to 11% faster.
+- Reading long prompts was about even in this comparison, from 6% slower to 11% faster. Version 0.1.4 reads faster, see below.
 - Not yet compared with llama.cpp on Vulkan or with Lemonade.
 
 In the work of a coding agent, 24 tasks with hidden tests, twice each, Qwen4 35B-A3B from the same file with 128K of context and the
@@ -93,28 +93,47 @@ same settings, 24 December 2026:
 The model writes something else in each run, so the solved tasks say that both work equally well, not that one is better. Ollama ran with
 HIP graphs off, which avoids crashes of ROCm on this machine and costs it some speed.
 
-Larger than the card, with 64 GB of RAM, in tokens a second, version 0.1.2 from its archive, 25 December 2026:
+Larger than the card, with 64 GB of RAM, in tokens a second, version 0.1.4 from its archive, 26 December 2026:
 
-| Model | Writing a new program | Editing a file | Reading a 28K prompt |
+| Model | Writing a new program | Editing a file | Reading a 25K prompt |
 |---|---|---|---|
-| Mistral 5 Nano 95B-A7B Q4 (53 GB) | 47 | 49 to 90 | 2040 |
-| Qwen3.8-Flash-Next 125B IQ3_XXS (76 GB), alone | 54 | 52 to 109 | 2130 |
-| the same with its MTP drafter (`-md`, `--spec-draft-n-max 5 --spec-draft-p-min 0.5`) | 93 | 98 to 115 | 2050 |
+| Mistral 5 Nano 95B-A7B Q4 (53 GB) | 47 | 50 to 88 | 2240 |
+| Qwen3.8-Flash-Next 125B IQ3_XXS (76 GB), alone | 51 | 52 to 114 | 2800 |
+| the same with its MTP drafter (`-md`, `--spec-draft-n-max 5 --spec-draft-p-min 0.5`) | 95 | 98 to 111 | - |
 
-The edited files passed their tests, but for one: Mistral's file with types and docstrings, with 0.1.1 as well.
+The edited files all passed their tests.
+
+Reading new text, in tokens a second, 0.1.3 against 0.1.4, both from their archives, middle of three rounds (`bench/reading.py`):
+
+| Model | About 1K tokens | About 7K tokens | About 25K tokens |
+|---|---|---|---|
+| Qwen4 35B-A3B Q4 | 3017 → 3966 | 3187 → 4917 | 3422 → 5167 |
+| Qwen3.6 35B-A3B Q4 | 2646 → 3584 | 3927 → 5761 | 3226 → 4615 |
+| Inkling 2 Mini 26B | 1613 → 2344 | 1793 → 1977 | 1381 → 1488 |
+| Qwen3.8 27B Q4 | 867 → 970 | 954 → 1036 | 876 → 943 |
+| Muse Glimmer 28B Q4 | 919 → 959 | 1014 → 1057 | 981 → 1018 |
+| Gemma 4 31B Q4 | 751 → 833 | 755 → 798 | 569 → 594 |
+| Qwen3.8-Flash-Next 125B IQ3_XXS | 833 → 834 | 2191 → 3191 | 2121 → 2803 |
+| Mistral 5 Nano 95B-A7B Q4 | 683 → 644 | 2195 → 2272 | 2129 → 2245 |
+
+The same text is counted differently by each model: Inkling, Gemma 4 and Muse Glimmer read 8K to 9K, 8K and 6K tokens in the middle column, and 33K, 31K
+and 24K in the last. Flash-Next's last number moved between 2355 and 3269 from round to round.
 
 How long a chat waits before the reply starts when it goes on, by how much new text the turn brings (`bench/turns.py`, both from their archives):
 
-| Model | New text | 0.1.2 | 0.1.3 |
+| Model | New text | 0.1.3 | 0.1.4 |
 |---|---|---|---|
-| Qwen3.6 35B-A3B Q4 | 80 tokens | 0.18 s | 0.10 s |
-| | 1,400 tokens | 0.63 s | 0.55 s |
-| Qwen4 35B-A3B Q4 | 80 tokens | 0.18 s | 0.09 s |
-| | 1,400 tokens | 0.64 s | 0.53 s |
-| Qwen3.8-Flash-Next with its drafter | 80 tokens | 0.68 s | 0.52 s |
-| | 1,400 tokens | 1.56 s | 1.40 s |
-| Mistral 5 Nano | 100 tokens | 0.70 s | 0.65 s |
-| | 1,400 tokens | 1.47 s | 1.42 s |
+| Qwen3.6 35B-A3B Q4 | 80 tokens | 0.10 s | 0.10 s |
+| | 1,400 tokens | 0.55 s | 0.43 s |
+| Qwen4 35B-A3B Q4 | 80 tokens | 0.09 s | 0.09 s |
+| | 1,400 tokens | 0.52 s | 0.38 s |
+| Inkling 2 Mini 26B | 130 tokens | 0.34 s | 0.35 s |
+| | 1,900 tokens | 3.30 s | 1.81 s |
+| Qwen3.8-Flash-Next with its drafter | 80 tokens | 0.52 s | 0.53 s |
+| | 1,400 tokens | 1.40 s | 1.37 s |
+| | 2,300 tokens | 1.86 s | 1.64 s |
+| Mistral 5 Nano | 100 tokens | 0.65 s | 0.67 s |
+| | 1,400 tokens | 1.42 s | 1.55 s |
 
 ## What works today
 
@@ -130,7 +149,7 @@ ROCM_WHEELS=$PWD/rocm/lib/python3.12/site-packages gfx1100/build.sh gfx1100
 
   For RDNA4 use the `gfx120X-all` index, for RDNA2 `gfx103X-all`, for RDNA3.5 `gfx1151` (or `gfx1150`), and pass the
   card's target to `build.sh` (these builds are not yet tried).
-- A ready archive (`gfx1100/pack.sh`, 147 MB, 0.9 GB unpacked): the server, the launcher and the ROCm 7 libraries they need, for gfx1100,
+- A ready archive (`gfx1100/pack.sh`, 148 MB, 0.9 GB unpacked): the server, the launcher and the ROCm 7 libraries they need, for gfx1100,
   gfx1101 and gfx1102 (only gfx1100 has been tried). It starts on Debian 12 and 13 and Ubuntu 24.04 with no ROCm installed, as fast
   as a build on the machine itself.
 - `okyloom check` looks at the card, the driver, the account's rights and the system, and says what is missing. A processor's integrated
