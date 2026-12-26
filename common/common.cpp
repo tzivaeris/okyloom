@@ -1476,15 +1476,39 @@ void common_moe_cache_fit(common_params & params) {
     if (!placement_user) {
         // a model that is wholly on the device needs less room to spare than a cache, whose uploads take scratch memory: half the margin
         // is enough, and a cache in its place would only be slower
-        bool fits = true;
+        auto fits_whole = [&](const measurement & mw) {
+            for (size_t i = 0; i < mw.devs.size(); i++) {
+                if (room_dev(mw, i) + 64*MiB + margin(i) - margin_whole(i) < 0) {
+                    return false;
+                }
+            }
+            return true;
+        };
         int64_t free_sum = 0;
         int64_t used_sum = 0;
         for (size_t i = 0; i < m.devs.size(); i++) {
-            fits      = fits && room_dev(m, i) + 64*MiB + margin(i) - margin_whole(i) >= 0;
             free_sum += m.mem[i].free;
             used_sum += used(m.mem[i]);
         }
-        if (fits && size_user == 0) {
+        if (fits_whole(m) && size_user == 0) {
+            // a prompt is read faster in larger parts, as long as the model still fits with their compute buffers
+            if (!keep.n_ubatch && params.n_ubatch == common_params().n_ubatch) {
+                const int32_t ub_base = params.n_ubatch;
+                params.moe_cache_size = 0;
+                for (int32_t ub : { 2048, 1024 }) {
+                    if (ub <= ub_base || ub > params.n_batch || (params.n_ctx > 0 && ub > params.n_ctx)) {
+                        continue;
+                    }
+                    params.n_ubatch = ub;
+                    measurement m_ub;
+                    if (measure(m_ub) && fits_whole(m_ub)) {
+                        LOG_INF("%s: --ubatch-size %d, the model fits with it too\n", __func__, ub);
+                        break;
+                    }
+                    params.n_ubatch = ub_base;
+                }
+                params.moe_cache_size = size_user;
+            }
             for (size_t i = 0; i < params.fit_params_target.size(); i++) {
                 params.fit_params_target[i] = (size_t) margin_whole(i); // for --fit, which runs after this and would move layers to the CPU
             }
@@ -1513,7 +1537,7 @@ void common_moe_cache_fit(common_params & params) {
 
     // ubatch: a prompt uploads the experts that it uses once per ubatch, so larger is faster, and the compute buffers of the devices grow with it
     // devices that lend their compute buffers to the cache while only small ubatches run (see llama_moe_cache::borrow) lose no cache to them during generation:
-    // there the largest of 8192, 4096, 2048 and 1024 is taken that costs at most half of the room of the cache, and the batch size grows with it if it is not given
+    // there the largest of 16384, 8192, 4096, 2048 and 1024 is taken that costs at most 3/5 of the room of the cache, and the batch size grows with it if it is not given
     // on other devices: the batch size (at most 2048) or 1024, when it costs at most a quarter of the room of the cache
     // a draft context has compute buffers of its own when the cache keeps experts in those of the main context, which is taken as given for the larger ubatches
     // a preset can set the ubatch and the batch size too
@@ -1564,9 +1588,9 @@ void common_moe_cache_fit(common_params & params) {
         const int64_t room_base = room(m, lent > 0);
         // the batch size limits the ubatch, unless it can grow with it
         const bool    b_free = n_lent > 0 && !keep.n_batch && b_base == n_batch_default;
-        const int32_t ub_max = b_free ? 8192 : n_lent > 0 ? b_base : std::min(b_base, (int32_t) 2048);
+        const int32_t ub_max = b_free ? 16384 : n_lent > 0 ? b_base : std::min(b_base, (int32_t) 2048);
         int32_t ub_prev = 0;
-        for (int32_t ub : { 8192, 4096, 2048, 1024 }) {
+        for (int32_t ub : { 16384, 8192, 4096, 2048, 1024 }) {
             ub = std::min(ub, ub_max);
             if (ub == ub_prev || ub <= ub_base || params.n_ubatch != ub_base || (params.n_ctx > 0 && ub > params.n_ctx)) {
                 continue;
@@ -1585,7 +1609,7 @@ void common_moe_cache_fit(common_params & params) {
             } else if (ok) {
                 // the size follows the ubatch, it is checked with the cache in place below
                 const int64_t room_ub = room(m_ub, n_lent > 0);
-                ok = room_base - room_ub <= room_base/(n_lent > 0 ? 2 : 4);
+                ok = room_base - room_ub <= (n_lent > 0 ? room_base*3/5 : room_base/4);
             }
             if (ok) {
                 m    = m_ub;
