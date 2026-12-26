@@ -963,7 +963,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
     const bool wrote_beginning_of_tile = fastmodulo(kbc0, blocks_per_ne00) == 0;
     const bool did_not_write_last      = fastdiv(kbc0, blocks_per_ne00) == fastdiv(kbc0_stop, blocks_per_ne00) && fastmodulo(kbc0_stop, blocks_per_ne00) != 0;
     if (did_not_have_any_data || wrote_beginning_of_tile || did_not_write_last) {
-        return;
+        GGML_CUDA_EXIT_BLOCK;
     }
 
     bool any_fixup = false;
@@ -1001,7 +1001,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
     }
 
     if (!any_fixup) {
-        return;
+        GGML_CUDA_EXIT_BLOCK;
     }
 
     // Only GB10 with J == 128 selects the tile order at runtime.
@@ -1050,7 +1050,7 @@ static __global__ void mul_mat_q_stream_k_fixup(
     const int j_sup    = col_high - col_low;
 
     if (j_sup <= 0) {
-        return;
+        GGML_CUDA_EXIT_BLOCK;
     }
 
     for (int j = threadIdx.y*warp_size + threadIdx.x; j < J; j += nwarps*warp_size) {

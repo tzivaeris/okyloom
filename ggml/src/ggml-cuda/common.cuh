@@ -204,6 +204,15 @@ int ggml_cuda_get_device();
 #define AMD_WMMA_256B_AVAILABLE
 #endif // defined(GGML_USE_HIP) && defined(RDNA3)
 
+// Leaves a kernel at once with all warps of the block, for blocks that have nothing to do.
+// A block that ends before all of its warps were started makes RDNA3 (seen on the RX 7900 XTX) split one of the next blocks over two compute
+// units: its warps do not share memory or barriers then and write wrong results. At a barrier the first warps wait for the last ones.
+#if defined(GGML_USE_HIP) && defined(RDNA3)
+#define GGML_CUDA_EXIT_BLOCK do { __syncthreads(); return; } while (0)
+#else
+#define GGML_CUDA_EXIT_BLOCK return
+#endif // defined(GGML_USE_HIP) && defined(RDNA3)
+
 #if defined(AMD_WMMA_128B_AVAILABLE) || defined(AMD_WMMA_256B_AVAILABLE)
 #define AMD_WMMA_AVAILABLE
 #endif // defined(AMD_WMMA_128B_AVAILABLE) || defined(AMD_WMMA_256B_AVAILABLE)

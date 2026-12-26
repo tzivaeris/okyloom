@@ -784,7 +784,7 @@ static __global__ void mul_mat_q_few(
         pair  = pairs + channel_dst*MMQ_FEW_PAIR_INTS;
         ncols = pair[1];
         if (ncols == 0) {
-            return;
+            GGML_CUDA_EXIT_BLOCK;
         }
         x += int64_t(pair[0])*stride_channel_x;
     } else {

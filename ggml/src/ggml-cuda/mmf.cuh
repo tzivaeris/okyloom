@@ -280,7 +280,7 @@ static __global__ void mul_mat_f_ids(
     const int ncols_expert = expert_end - expert_start;
 
     if (ncols_expert == 0) {
-        return;
+        GGML_CUDA_EXIT_BLOCK;
     }
 
     GGML_UNUSED(channel_ratio);
