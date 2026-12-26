@@ -1,5 +1,6 @@
 #include "common-arch.cuh"
 #include "common-context.cuh"
+#include "mmw.cuh"
 #include "mm.cuh"
 #include "convert.cuh"
 #include "fp8.cuh"
@@ -493,6 +494,14 @@ static bool ggml_cuda_mul_mat(ggml_backend_cuda_context & ctx, const ggml_tensor
         ggml_cuda_mul_mat_vec_f(ctx, src1, src0, nullptr, &dst_vec);
         return false;
     }
+    if (!scale_fold && ggml_cuda_should_use_mmw(src0, src1, dst, cc)) {
+        ggml_cuda_mul_mat_w(ctx, src0, src1, dst);
+        return false;
+    }
+    if (!scale_fold && ggml_cuda_should_use_mmw_q(src0, src1, nullptr, dst, cc)) {
+        ggml_cuda_mul_mat_w_q(ctx, src0, src1, nullptr, dst);
+        return false;
+    }
     if (src1->type == GGML_TYPE_F32 && ggml_cuda_should_use_mmf(src0->type, cc, warp_size, src0->ne, src0->nb, ne11, /*mul_mat_id =*/ false)) {
         if (dst->type != GGML_TYPE_F32) {
             // MMF writes only F32
@@ -609,6 +618,11 @@ static bool ggml_cuda_mul_mat_id(ggml_backend_cuda_context & ctx, ggml_tensor * 
 
         if (use_mmq_few) {
             ggml_cuda_mul_mat_q_few(ctx, src0, src1, ids, dst);
+            return false;
+        }
+
+        if (!scale_fold && ggml_cuda_should_use_mmw_q(src0, src1, ids, dst, cc)) {
+            ggml_cuda_mul_mat_w_q(ctx, src0, src1, ids, dst);
             return false;
         }
 

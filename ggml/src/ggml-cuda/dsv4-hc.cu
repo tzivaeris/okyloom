@@ -213,6 +213,32 @@ static __global__ void dsv4_hc_post(
     dst[i0*sd0 + idst*sd1 + it*sd2] = ggml_cuda_cast<T>(sum);
 }
 
+// The same without comb for many tokens and contiguous tensors, which the memory bounds: one token per block, 4 values at a time, x is read once
+template <bool gated>
+static __global__ void dsv4_hc_post_wide(
+        const float * x, const float * residual, const float * post, float * dst, const int n_embd, const int hc, const int64_t sp1,
+        const float gate_scale_in, const float gate_scale_out) {
+    const int64_t it = blockIdx.x;
+    const float4 * x4 = (const float4 *) (x + it*n_embd);
+    const float4 * r4 = (const float4 *) (residual + it*n_embd*hc);
+    float4 *       d4 = (float4 *) (dst + it*n_embd*hc);
+
+    float p[8];
+    for (int ih = 0; ih < hc; ++ih) {
+        p[ih] = post[it*sp1 + ih];
+        if constexpr (gated) {
+            p[ih] = gate_scale_out/(1.0f + expf(-(gate_scale_in*p[ih])));
+        }
+    }
+    for (int i = threadIdx.x; i < n_embd/4; i += blockDim.x) {
+        const float4 a = x4[i];
+        for (int ih = 0; ih < hc; ++ih) {
+            const float4 r = r4[ih*(n_embd/4) + i];
+            d4[ih*(n_embd/4) + i] = make_float4(r.x + a.x*p[ih], r.y + a.y*p[ih], r.z + a.z*p[ih], r.w + a.w*p[ih]);
+        }
+    }
+}
+
 // fused dst = scale_out*sigmoid(x*scale_in + base) + bias_out
 static __global__ void dsv4_hc_weights_f32(
         const float * x,
@@ -394,6 +420,17 @@ static void dsv4_hc_post_cuda(ggml_backend_cuda_context & ctx, ggml_tensor * dst
     const int64_t n_embd   = x->ne[0];
     const int64_t n_tokens = x->ne[1];
     const int64_t hc       = residual->ne[1];
+
+    if constexpr (std::is_same_v<T, float>) {
+        const auto aligned = [](const ggml_tensor * t) { return ggml_is_contiguous(t) && (uintptr_t) t->data % sizeof(float4) == 0; };
+        if (!comb && n_tokens >= 64 && hc <= 8 && n_embd % 4 == 0 && post->nb[0] == sizeof(float) && aligned(x) && aligned(residual) && aligned(dst)) {
+            ggml_cuda_kernel_launch(gated ? dsv4_hc_post_wide<true> : dsv4_hc_post_wide<false>,
+                ggml_cuda_kernel_launch_params(dim3(n_tokens, 1, 1), dim3(128, 1, 1), 0, ctx.stream()),
+                (const float *) x->data, (const float *) residual->data, (const float *) post->data, (float *) dst->data, (int) n_embd, (int) hc,
+                (int64_t) (nbp1/sizeof(float)), gate_in, gate_out);
+            return;
+        }
+    }
 
     const int block_size = 256;
     const int64_t nr = n_embd * hc * n_tokens;

@@ -16,7 +16,7 @@ void ggml_cuda_op_dsv4_hc_weights(ggml_backend_cuda_context & ctx, const ggml_te
 struct ggml_cuda_hc_mix {
     const ggml_tensor * x;         // F32  [n_embd, hc, n_tokens]
     const ggml_tensor * gamma;     // F32  [n_embd, hc]
-    const ggml_tensor * w_inject;  // BF16 [n_embd*hc, hc]
+    const ggml_tensor * w_inject;  // BF16 [n_embd*hc, hc], or null: then w_down has its rows as well, after its own, and inject the values of both
     const ggml_tensor * w_down;    // BF16 [n_embd*hc, n_lo]
     const ggml_tensor * w_up;      // BF16 [n_lo, n_embd*hc]
     ggml_tensor *       xn;        // its memory holds the norm of each stream
@@ -29,6 +29,10 @@ struct ggml_cuda_hc_mix {
 };
 bool ggml_cuda_op_hc_mix_supported(const ggml_cuda_hc_mix & m);
 void ggml_cuda_op_hc_mix(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix & m);
+
+// the same for many tokens, see mmw-hc.cu
+bool ggml_cuda_op_hc_mix_many_supported(const ggml_cuda_hc_mix & m, int cc);
+void ggml_cuda_op_hc_mix_many(ggml_backend_cuda_context & ctx, const ggml_cuda_hc_mix & m);
 
 // dst = base + y*sigmoid(w*x), one weight row, the gated shared expert of qwen3next and qwen4exp for a few tokens
 void ggml_cuda_op_gated_add(ggml_backend_cuda_context & ctx, const ggml_tensor * w, const ggml_tensor * x,

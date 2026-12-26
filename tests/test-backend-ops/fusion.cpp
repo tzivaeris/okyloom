@@ -1575,6 +1575,70 @@ struct test_dsv4_hc_weights : public test_case {
     }
 };
 
+// The hyper-connection mix of qwen4exp with low-rank gates, from the norm to the output of the block in all streams
+struct test_hc_mix : public test_case {
+    const int64_t n_embd;
+    const int64_t n_lo;
+    const int64_t n_tokens;
+    const bool    merged; // one matrix for both down projections
+
+    test_hc_mix(int64_t n_embd = 2560, int64_t n_lo = 320, int64_t n_tokens = 64, bool merged = false)
+        : n_embd(n_embd), n_lo(n_lo), n_tokens(n_tokens), merged(merged) {}
+
+    std::string op_desc(ggml_tensor * t) override {
+        GGML_UNUSED(t);
+        return "HC_MIX";
+    }
+
+    std::string vars() override {
+        return VARS_TO_STR4(n_embd, n_lo, n_tokens, merged);
+    }
+
+    bool run_whole_graph() override { return true; }
+
+    double max_nmse_err() override { return 1e-5; } // the streams are rounded to BF16 or F16
+
+    ggml_tensor * build_graph(ggml_context * ctx) override {
+        constexpr int64_t n_hc = 4;
+        ggml_tensor * x        = ggml_new_tensor_3d(ctx, GGML_TYPE_F32,  n_embd, n_hc, n_tokens);
+        ggml_tensor * w_norm   = ggml_new_tensor_2d(ctx, GGML_TYPE_F32,  n_embd, n_hc);
+        ggml_tensor * w_inject = merged ? nullptr : ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, n_embd*n_hc, n_hc);
+        ggml_tensor * w_down   = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, n_embd*n_hc, n_lo + (merged ? n_hc : 0));
+        ggml_tensor * w_up     = ggml_new_tensor_2d(ctx, GGML_TYPE_BF16, n_lo, n_embd*n_hc);
+
+        ggml_tensor * xn     = ggml_reshape_2d(ctx, ggml_mul(ctx, ggml_rms_norm(ctx, x, 1e-6f), w_norm), n_embd*n_hc, n_tokens);
+        ggml_tensor * inject = nullptr;
+        ggml_tensor * lo     = nullptr;
+        if (merged) {
+            ggml_tensor * both = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f/n_hc);
+            lo     = ggml_view_2d(ctx, both, n_lo, n_tokens, both->nb[1], 0);
+            inject = ggml_view_2d(ctx, both, n_hc, n_tokens, both->nb[1], n_lo*sizeof(float));
+        } else {
+            inject = ggml_scale(ctx, ggml_mul_mat(ctx, w_inject, xn), 1.0f/n_hc);
+            if (mode == MODE_TEST) {
+                ggml_build_forward_expand(gf, inject);
+            }
+            lo = ggml_scale(ctx, ggml_mul_mat(ctx, w_down, xn), 1.0f/n_hc);
+        }
+        lo = ggml_silu(ctx, lo);
+        ggml_tensor * gate   = ggml_mul_mat(ctx, w_up, lo);
+        ggml_tensor * mixed  = ggml_dsv4_hc_pre_gated(ctx, ggml_reshape_3d(ctx, xn, n_embd, n_hc, n_tokens),
+            ggml_reshape_3d(ctx, gate, n_embd, n_hc, n_tokens), 1.0f/n_hc);
+        ggml_tensor * out    = ggml_dsv4_hc_post(ctx, mixed, x, ggml_scale(ctx, ggml_sigmoid(ctx, inject), 2.0f), nullptr);
+        ggml_set_name(out, "out");
+        return out;
+    }
+
+    void initialize_tensors(ggml_context * ctx) override {
+        for (ggml_tensor * t = ggml_get_first_tensor(ctx); t != nullptr; t = ggml_get_next_tensor(ctx, t)) {
+            if (t->op == GGML_OP_NONE) {
+                const float range = t->type == GGML_TYPE_BF16 ? (t->ne[0] == n_lo ? 0.5f : 0.05f) : 1.0f;
+                init_tensor_uniform(t, -range, range);
+            }
+        }
+    }
+};
+
 struct test_dsv4_hc_chain : public test_case {
     const ggml_type wtype;
     const int64_t   n_embd;
@@ -4280,6 +4344,11 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, true));
         test_cases.emplace_back(new test_dsv4_hc_weights(31,   n_tokens, false, true));
     }
+    // with many tokens also groups of 16 that are filled in part
+    for (int64_t n_tokens : { 1, 6, 9, 40, 57, 64, 513, 600, 4097 }) {
+        test_cases.emplace_back(new test_hc_mix(2560, 320, n_tokens));
+        test_cases.emplace_back(new test_hc_mix(2048, 256, n_tokens, true));
+    }
     for (int64_t n_embd : {96, 256}) {
         for (int64_t n_tokens : {1, 64}) {
             test_cases.emplace_back(new test_dsv4_hc_chain(GGML_TYPE_Q4_0, n_embd, n_tokens, true,  true));
@@ -4933,6 +5002,14 @@ void add_eval_cases_fusion(std::vector<std::unique_ptr<test_case>> & test_cases)
             test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 1, 64, 448, {16, 4}));
             test_cases.emplace_back(new test_moe_down_sum(type, 16, 6, 64, 1856));
         }
+    }
+    // many tokens, whose products take other kernels: experts with a few and with many columns, and none
+    for (ggml_type type : all_types) {
+        for (int tokens : { 77, 520 }) {
+            test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, tokens, 160, 512, {32, 8}));
+            test_cases.emplace_back(new test_moe_down_sum(type, 32, 8, 512, 256, 0, tokens));
+        }
+        test_cases.emplace_back(new test_mul_mat_fusion(type, GGML_GLU_OP_SWIGLU, 600, 192, 512, { 0, 1}));
     }
     for (ggml_glu_op glu : {GGML_GLU_OP_REGLU, GGML_GLU_OP_GEGLU, GGML_GLU_OP_GEGLU_ERF, GGML_GLU_OP_GEGLU_QUICK, GGML_GLU_OP_SWIGLU_CLAMP}) {
         test_cases.emplace_back(new test_mul_mat_fusion(GGML_TYPE_Q4_0, glu, 1, 64, 512, {16, 4}));

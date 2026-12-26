@@ -21,4 +21,7 @@ struct ggml_cuda_ssm_conv_state {
     int64_t         n_dst;
 };
 
+// up to 32 tokens, more only if everything is aligned
+bool ggml_cuda_op_ssm_conv_state_supports(const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, const ggml_tensor * silu_dst);
+
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst);

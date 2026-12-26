@@ -126,6 +126,9 @@ static __global__ void ssm_conv_long_token(const T * __restrict__ src0, const fl
     }
 }
 
+// with more tokens the rest of them only reads x: ssm_conv_state_rest_f32
+static constexpr int64_t SSM_CONV_STATE_TOKENS = 32;
+
 // the arithmetic of ssm_conv<float, true, ...>, column k of [window | x] is read from where it is stored
 template <size_t split_d_inner, size_t d_conv>
 static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, const float * w_ptr, const int src1_nb1,
@@ -168,7 +171,8 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
 
     const float b = 0.0f;
 
-    for (int64_t i = 0; i < n_t; i++) {
+    const int64_t n_here = min(n_t, SSM_CONV_STATE_TOKENS);
+    for (int64_t i = 0; i < n_here; i++) {
         float sumf = 0.0f;
 
         if (i == 0) {
@@ -194,6 +198,72 @@ static __global__ void ssm_conv_state_f32(const ggml_cuda_ssm_conv_state args, c
     }
 }
 
+// Tokens SSM_CONV_STATE_TOKENS and up, for d_conv 4. x is kept channels first, so a thread takes 4 neighbouring channels and goes along the
+// tokens: every value is loaded once and no transposed copy is needed.
+template <int n_threads, int n_tokens>
+static __global__ void ssm_conv_state_rest_f32(const float * x_ptr, const int64_t x_st, const int64_t x_ss, const float * w_ptr, const int64_t stride_w,
+                                               float * dst_ptr, const int64_t stride_y, const int64_t stride_s, const int64_t n_t) {
+    constexpr int step = 8; // tokens loaded at a time
+    static_assert(n_tokens % step == 0);
+    const int64_t c  = ((int64_t) blockIdx.y*n_threads + threadIdx.x)*4;
+    const int64_t t0 = SSM_CONV_STATE_TOKENS + (int64_t) blockIdx.z*n_tokens;
+    const float * x  = x_ptr + blockIdx.x*x_ss + c;
+    float *     dst  = dst_ptr + blockIdx.x*stride_s + c;
+
+    float w[4][4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        *(float4 *) w[i] = *(const float4 *) (w_ptr + (c + i)*stride_w);
+    }
+    float v[step + 3][4]; // tokens t - 3 to t + step - 1
+#pragma unroll
+    for (int j = 0; j < 3; ++j) {
+        *(float4 *) v[j] = *(const float4 *) (x + (t0 - 3 + j)*x_st);
+    }
+    const int64_t t1 = min(t0 + n_tokens, n_t);
+    for (int64_t t = t0; t < t1; t += step) {
+#pragma unroll
+        for (int j = 0; j < step; ++j) {
+            if (t + j < t1) {
+                *(float4 *) v[3 + j] = *(const float4 *) (x + (t + j)*x_st);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < step; ++j) {
+            if (t + j < t1) {
+                float y[4];
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    y[i] = ggml_cuda_op_silu_single(v[j][i]*w[i][0] + v[j + 1][i]*w[i][1] + v[j + 2][i]*w[i][2] + v[j + 3][i]*w[i][3]);
+                }
+                *(float4 *) (dst + (t + j)*stride_y) = make_float4(y[0], y[1], y[2], y[3]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < 3; ++j) {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                v[j][i] = v[step + j][i];
+            }
+        }
+    }
+}
+
+bool ggml_cuda_op_ssm_conv_state_supports(const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, const ggml_tensor * silu_dst) {
+    if (silu_dst->ne[1] <= SSM_CONV_STATE_TOKENS) {
+        return true;
+    }
+#ifdef GGML_USE_HIP
+    // the store must not write what the second kernel reads, it only has the window then
+    return conv_w->ne[0] == 4 && silu_dst->ne[0] % 1024 == 0 && conv_w->nb[1] % 16 == 0 && (uintptr_t) conv_w->data % 16 == 0 &&
+        (uintptr_t) args.x % 16 == 0 && args.x_st % 4 == 0 && args.x_ss % 4 == 0 && (uintptr_t) silu_dst->data % 16 == 0 &&
+        silu_dst->nb[1] % 16 == 0 && silu_dst->nb[2] % 16 == 0;
+#else
+    GGML_UNUSED_VARS(args, conv_w);
+    return false;
+#endif // GGML_USE_HIP
+}
+
 void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cuda_ssm_conv_state & args, const ggml_tensor * conv_w, ggml_tensor * silu_dst) {
     const int64_t nc  = conv_w->ne[0];
     const int64_t nr  = silu_dst->ne[0];
@@ -202,7 +272,7 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
 
     const int threads = 128;
 
-    GGML_ASSERT(nc == 4 && n_t <= 32 && nr % threads == 0);
+    GGML_ASSERT(nc == 4 && nr % threads == 0 && ggml_cuda_op_ssm_conv_state_supports(args, conv_w, silu_dst));
     GGML_ASSERT(args.n_dst >= 1 && args.n_dst <= nc - 1 + n_t);
     GGML_ASSERT(conv_w->type == GGML_TYPE_F32 && conv_w->nb[0] == sizeof(float));
     GGML_ASSERT(silu_dst->type == GGML_TYPE_F32 && silu_dst->nb[0] == sizeof(float));
@@ -211,6 +281,17 @@ void ggml_cuda_op_ssm_conv_state(ggml_backend_cuda_context & ctx, const ggml_cud
     const ggml_cuda_kernel_launch_params launch_params = ggml_cuda_kernel_launch_params(blocks, threads, 0, ctx.stream());
     ggml_cuda_kernel_launch(ssm_conv_state_f32<threads, 4>, launch_params, args, (const float *) conv_w->data, (int) conv_w->nb[1],
                             (float *) silu_dst->data, (int) silu_dst->nb[1], (int) silu_dst->nb[2], n_t);
+
+#ifdef GGML_USE_HIP
+    if (n_t > SSM_CONV_STATE_TOKENS) {
+        constexpr int rest_threads = 256;
+        constexpr int rest_tokens  = 64;
+        const dim3 rest_blocks(n_s, nr/(4*rest_threads), (n_t - SSM_CONV_STATE_TOKENS + rest_tokens - 1)/rest_tokens);
+        ggml_cuda_kernel_launch(ssm_conv_state_rest_f32<rest_threads, rest_tokens>, ggml_cuda_kernel_launch_params(rest_blocks, rest_threads, 0, ctx.stream()),
+                                args.x, args.x_st, args.x_ss, (const float *) conv_w->data, (int64_t) (conv_w->nb[1]/sizeof(float)),
+                                (float *) silu_dst->data, (int64_t) (silu_dst->nb[1]/sizeof(float)), (int64_t) (silu_dst->nb[2]/sizeof(float)), n_t);
+    }
+#endif // GGML_USE_HIP
 }
 
 template <typename T, bool apply_silu>
