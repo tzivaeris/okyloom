@@ -7,6 +7,7 @@
 #include "fattn-mma-f16.cuh"
 #include "fattn-tile.cuh"
 #include "fattn-vec.cuh"
+#include "fattn-rows.cuh"
 #include "fattn.cuh"
 
 template <int ncols1>
@@ -882,6 +883,7 @@ enum best_fattn_kernel {
     BEST_FATTN_KERNEL_TILE    = 200,
     BEST_FATTN_KERNEL_VEC     = 100,
     BEST_FATTN_KERNEL_MMA_F16 = 400,
+    BEST_FATTN_KERNEL_ROWS    = 300,
 };
 
 // K/V types for which there is a vector kernel template instance, other kernels convert these to f16:
@@ -1060,6 +1062,10 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
         return Q->ne[0] != 40 && Q->ne[0] != 72 ? BEST_FATTN_KERNEL_MMA_F16 : BEST_FATTN_KERNEL_NONE;
     }
 
+    if (ggml_cuda_flash_attn_ext_shall_use_rows(cc, dst)) {
+        return BEST_FATTN_KERNEL_ROWS;
+    }
+
     // On RDNA4 and RDNA3 the tile kernel is used for q4_0 and q8_0 K/V with GQA and few Q columns, its configs were tuned on RDNA4.
     if ((GGML_CUDA_CC_IS_RDNA4(cc) || GGML_CUDA_CC_IS_RDNA3(cc)) && ggml_cuda_flash_attn_ext_tile_shall_use_quant(cc, dst)) {
         return BEST_FATTN_KERNEL_TILE;
@@ -1185,6 +1191,17 @@ static best_fattn_kernel ggml_cuda_get_best_fattn_kernel(const int device, const
     return tile_kernel;
 }
 
+// the places after dst for K and V as F16, as in ggml_cuda_flash_attn_ext_get_f16_extra_data but for F16 K and V too. returns the end
+static uintptr_t ggml_cuda_flash_attn_ext_rows_extra(const ggml_tensor * dst, uintptr_t * K4, uintptr_t * V4) {
+    const uintptr_t k = GGML_PAD((uintptr_t) dst->data + ggml_nbytes(dst), 128);
+    const uintptr_t v = GGML_PAD(k + ggml_nelements(dst->src[1])*sizeof(half), 128);
+    if (K4 && V4) {
+        *K4 = k;
+        *V4 = v;
+    }
+    return v + ggml_nelements(dst->src[2])*sizeof(half);
+}
+
 size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * dst) {
     GGML_ASSERT(dst->op == GGML_OP_FLASH_ATTN_EXT);
 
@@ -1209,6 +1226,8 @@ size_t ggml_cuda_flash_attn_ext_get_alloc_size(int device, const ggml_tensor * d
             need_f16_K = true;
             need_f16_V = true;
             break;
+        case BEST_FATTN_KERNEL_ROWS:
+            return ggml_cuda_flash_attn_ext_rows_extra(dst, nullptr, nullptr) - (uintptr_t) dst->data;
         case BEST_FATTN_KERNEL_VEC: {
             const bool f16_fallback = ggml_cuda_get_fattn_vec_case(Q->ne[0], K->type, V->type) == nullptr;
             need_f16_K = K->type == GGML_TYPE_F32 || f16_fallback;
@@ -1238,6 +1257,12 @@ void ggml_cuda_flash_attn_ext(ggml_backend_cuda_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_MMA_F16:
             ggml_cuda_flash_attn_ext_mma_f16(ctx, dst);
             break;
+        case BEST_FATTN_KERNEL_ROWS: {
+            uintptr_t K4;
+            uintptr_t V4;
+            ggml_cuda_flash_attn_ext_rows_extra(dst, &K4, &V4);
+            ggml_cuda_flash_attn_ext_rows(ctx, dst, (void *) K4, (void *) V4);
+        } break;
     }
 }
 
