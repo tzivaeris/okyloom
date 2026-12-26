@@ -15,6 +15,7 @@
 #include "unicode.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cinttypes>
 #include <climits>
 #include <cmath>
@@ -2976,11 +2977,12 @@ struct common_warm_blocks {
 
 struct common_warm_store {
     static constexpr size_t min_size = 4ull << 20;
-    static constexpr size_t max_size = 512ull << 20;
+    static constexpr size_t max_size = 512ull << 20; // of the blocks that are kept ready
     static constexpr size_t n_ready  = 2;       // a turn of a chat saves two or three states
 
     std::mutex mtx;
     common_warm_blocks sizes[2];                // the model's states and its drafter's
+    std::vector<std::pair<void *, size_t>> spare; // freed blocks of other sizes, the next block is made of one of them
     uint64_t tick = 0;
     bool preparing = false;
 
@@ -2993,6 +2995,36 @@ struct common_warm_store {
     static void * map(size_t n) {
         void * p = mmap(nullptr, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         return p == MAP_FAILED ? nullptr : p;
+    }
+
+    // Has Linux hand out the pages of a new block, on some threads at once: one takes 0.35 ms for a MiB. Large pages would need fewer of these
+    // steps, but Linux may stop for seconds to make room for them when the memory is nearly full.
+    static void touch(char * p, size_t n) {
+#ifdef MADV_POPULATE_WRITE
+        const size_t part = 16ull << 20;
+        const size_t n_parts = (n + part - 1) / part;
+        std::atomic<size_t> next{0};
+        const auto work = [&]() {
+            for (size_t i = next++; i < n_parts; i = next++) {
+                madvise(p + i*part, std::min(part, n - i*part), MADV_POPULATE_WRITE); // without it the pages come as they are written
+            }
+        };
+        std::vector<std::thread> threads;
+        for (size_t i = 1; i < std::min<size_t>({ 8, n_parts, std::max(1u, std::thread::hardware_concurrency()/2) }); ++i) {
+            try {
+                threads.emplace_back(work);
+            } catch (const std::system_error &) {
+                break;
+            }
+        }
+        work();
+        for (auto & t : threads) {
+            t.join();
+        }
+#else
+        (void) p;
+        (void) n;
+#endif // MADV_POPULATE_WRITE
     }
 
     common_warm_blocks * find(size_t n) {
@@ -3049,14 +3081,14 @@ common_warm_store & warm_store() {
 }
 
 void * common_warm_alloc(size_t size) {
-    if (size < common_warm_store::min_size || size > common_warm_store::max_size) {
+    if (size < common_warm_store::min_size) {
         return nullptr;
     }
     auto & store = warm_store();
     const size_t n = common_warm_store::round(size);
 
     void * res = nullptr;
-    {
+    if (size <= common_warm_store::max_size) {
         std::lock_guard<std::mutex> lock(store.mtx);
         auto * blocks = store.find(n);
         if (!blocks) {
@@ -3082,30 +3114,83 @@ void * common_warm_alloc(size_t size) {
         }
     }
     if (!res) {
-        res = common_warm_store::map(n);
+        // an old state often leaves right before a new one comes: its block gets the new size and keeps the pages it has
+        size_t n_old = 0;
+        {
+            std::lock_guard<std::mutex> lock(store.mtx);
+            if (!store.spare.empty()) {
+                const auto dist = [n](const std::pair<void *, size_t> & b) { return b.second > n ? b.second - n : n - b.second; };
+                const auto best = std::min_element(store.spare.begin(), store.spare.end(),
+                    [&](const auto & a, const auto & b) { return dist(a) < dist(b); });
+                res   = best->first;
+                n_old = best->second;
+                store.spare.erase(best);
+            }
+        }
+        if (res) {
+            void * moved = n_old == n ? res : mremap(res, n_old, n, MREMAP_MAYMOVE);
+            if (moved == MAP_FAILED) {
+                munmap(res, n_old);
+                moved = nullptr;
+                n_old = 0;
+            }
+            res = moved;
+        }
+        if (!res) {
+            res = common_warm_store::map(n);
+        }
         if (!res) {
             throw std::bad_alloc();
+        }
+        if (n > n_old) {
+            common_warm_store::touch((char *) res + n_old, n - n_old);
         }
     }
     return res;
 }
 
 bool common_warm_free(void * p, size_t size) {
-    if (size < common_warm_store::min_size || size > common_warm_store::max_size) {
+    if (size < common_warm_store::min_size) {
         return false;
     }
     auto & store = warm_store();
     const size_t n = common_warm_store::round(size);
-    {
+    if (size <= common_warm_store::max_size) {
         std::lock_guard<std::mutex> lock(store.mtx);
         auto * blocks = store.find(n);
         if (blocks && blocks->ready.size() < common_warm_store::n_ready) {
             blocks->ready.push_back(p);
             return true;
         }
+        if (store.spare.size() < common_warm_store::n_ready) {
+            store.spare.emplace_back(p, n);
+            return true;
+        }
     }
-    munmap(p, n);
+    try {
+        std::thread([p, n]() { munmap(p, n); }).detach(); // 0.1 ms for a MiB
+    } catch (const std::system_error &) {
+        munmap(p, n);
+    }
     return true;
+}
+
+size_t common_memory_to_spare() {
+    std::ifstream file("/proc/meminfo");
+    std::string name;
+    std::string unit;
+    size_t kib   = 0;
+    size_t total = 0;
+    while (file >> name >> kib) {
+        std::getline(file, unit);
+        if (name == "MemTotal:") {
+            total = kib;
+        } else if (name == "MemAvailable:") {
+            const size_t keep = std::max<size_t>(2ull << 20, total/6);
+            return kib > keep ? (kib - keep) << 10 : 0;
+        }
+    }
+    return SIZE_MAX;
 }
 #endif
 

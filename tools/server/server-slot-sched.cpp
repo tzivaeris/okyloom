@@ -710,6 +710,21 @@ server_prompt_cache_state * server_prompt_cache::alloc(const server_prompt & pro
         }
     }
 
+#if defined(__linux__)
+    // the limit may be more than the machine has left beside the model
+    size_t spare = common_memory_to_spare();
+    while (spare < state_size_new && !states.empty()) {
+        const size_t size_old = states.front().size();
+        SRV_WRN(" - making room for prompt cache entry, main memory is short, removing oldest entry (size = %.3f MiB)\n", size_old / (1024.0 * 1024.0));
+        pop_oldest();
+        spare += size_old; // it is given back in the background
+    }
+    if (spare < state_size_new) {
+        SRV_WRN(" - the prompt is not saved (%.3f MiB), main memory is short\n", state_size_new / (1024.0 * 1024.0));
+        return nullptr;
+    }
+#endif
+
     common_state_data state_data_tgt;
     common_state_data state_data_dft;
 

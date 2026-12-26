@@ -1378,10 +1378,15 @@ enum ggml_opt_optimizer_type common_opt_get_optimizer(const char *);
 // Memory for the saved states of a chat (Okyloom). Copying 128 MiB from the card takes 6 ms into memory that has been written
 // before and 45 ms into new memory, whose pages Linux hands out and clears one by one during the copy. So blocks of 4 to 512 MiB
 // come from a small store of ready ones: what a deleted state leaves behind, and new blocks prepared in the background.
-// Returns null for other sizes; throws std::bad_alloc like the standard allocator.
+// A block that has to be made at once gets its pages on several threads.
+// Returns null for smaller sizes; throws std::bad_alloc like the standard allocator.
 void * common_warm_alloc(size_t size);
 // returns false if the memory is not from common_warm_alloc
 bool common_warm_free(void * p, size_t size);
+
+// Bytes of main memory that can be used while a sixth of it (2 GiB at least) stays free. With less than that the kernel stops the copies to
+// the card for seconds now and then to make room. SIZE_MAX if it is not known.
+size_t common_memory_to_spare();
 #endif
 
 // leave default-inserted elements uninitialized; callers must fill them before use
